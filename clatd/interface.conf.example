@@ -1,0 +1,12 @@
+# Deploy this at /etc/clatd/<iface>.conf for each ccmniN interface name
+# you've observed on your device (e.g. /etc/clatd/ccmni0.conf,
+# /etc/clatd/ccmni1.conf, /etc/clatd/ccmni2.conf - the cellular bearer's
+# interface name isn't fixed and changes across reconnects/RAT changes on
+# this modem). 50-clatd-percif picks which clatd@<iface>.service to run
+# dynamically at dispatch time, but each per-interface unit still reads its
+# own conf file, so every name you might see needs one of these.
+#
+# See ../README.md for the rest of the setup steps and why this is the only
+# override needed.
+
+v4-conncheck-enable=0

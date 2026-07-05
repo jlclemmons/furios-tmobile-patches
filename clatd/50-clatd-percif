@@ -1,0 +1,63 @@
+#!/bin/sh
+#
+# NetworkManager dispatcher script for clatd, replacing the clatd package's
+# own /usr/lib/NetworkManager/dispatcher.d/50-clatd.
+#
+# That script unconditionally restarts the *global* clatd.service on every
+# interface up/down event. We use the per-interface systemd template
+# instead (clatd@<iface>.service), because the global unit's
+# v4-conncheck-enable exits immediately whenever the system already has any
+# IPv4 default route (e.g. from Wi-Fi) - even though cellular still needs
+# its own translated IPv4 path independent of Wi-Fi. Since clatd@.service
+# has Conflicts=clatd.service in its own unit file, every restart of the
+# global unit kills whichever clatd@<iface>.service instance is running,
+# within milliseconds, forever. Install this script instead of (not in
+# addition to) the package's own - see the README for the chmod -x step.
+#
+# The cellular bearer's kernel interface name (ccmni0, ccmni1, ccmni2, ...)
+# is not fixed - it's been observed to change across reconnects and RAT
+# changes on this modem. Rather than hardcoding one, this script asks
+# ModemManager which interface currently backs the connected bearer, each
+# time it runs, and makes sure only that clatd@<iface>.service instance is
+# running - stopping any other clatd@ccmniN.service left over from a
+# previous interface name.
+
+# Don't react to our own clat tun interface coming up/down - avoid a
+# restart loop (mirrors the guard in the original clatd dispatcher script).
+[ "$DEVICE_IFACE" = "clat" ] && exit 0
+
+# Only interface up/down events matter here.
+[ "$2" != "up" ] && [ "$2" != "down" ] && exit 0
+
+which mmcli > /dev/null 2>&1 || exit 0
+which systemctl > /dev/null 2>&1 || exit 0
+
+CELLULAR_IFACE=""
+
+for modem_path in $(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+'); do
+    modem_idx=${modem_path##*/}
+    for bearer_path in $(mmcli -m "$modem_idx" 2>/dev/null | grep -oE '/Bearer/[0-9]+'); do
+        bearer_idx=${bearer_path##*/}
+        bearer_info=$(mmcli -b "$bearer_idx" 2>/dev/null)
+        if echo "$bearer_info" | grep -q 'connected: *yes'; then
+            iface=$(echo "$bearer_info" | sed -n 's/.*interface: *//p' | head -1)
+            if [ -n "$iface" ]; then
+                CELLULAR_IFACE="$iface"
+                break 2
+            fi
+        fi
+    done
+done
+
+# Stop any clatd@ccmniN.service instances that don't match the current
+# interface (leftover from a previous reconnect that changed the name).
+for unit in $(systemctl list-units --all --plain --no-legend 'clatd@ccmni*.service' 2>/dev/null | awk '{print $1}'); do
+    stale_iface=$(echo "$unit" | sed -n 's/^clatd@\(.*\)\.service$/\1/p')
+    if [ "$stale_iface" != "$CELLULAR_IFACE" ]; then
+        systemctl --no-block stop "$unit" 2>/dev/null
+    fi
+done
+
+if [ -n "$CELLULAR_IFACE" ]; then
+    systemctl --no-block restart "clatd@${CELLULAR_IFACE}.service"
+fi

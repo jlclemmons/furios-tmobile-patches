@@ -202,52 +202,71 @@ This installs both a global auto-detecting `clatd.service` and a templated
 device and exits immediately if the system already has any IPv4 default
 route (e.g. from Wi-Fi) — which means it will never activate for cellular
 specifically while Wi-Fi is also connected, even though cellular still needs
-its own translated IPv4 path independent of Wi-Fi. So: disable the global
-one, use the interface-specific template instead, pointed at the cellular
-interface (find it via `mmcli -b 0 | grep interface`, typically `ccmni1` on
-this modem):
+its own translated IPv4 path independent of Wi-Fi. So we use the
+interface-specific template instead.
+
+The cellular bearer's kernel interface name (`ccmni0`, `ccmni1`, `ccmni2`,
+...) is **not fixed** — we've seen it be `ccmni0`, `ccmni1`, and `ccmni2`
+across different reconnects/RAT changes on this modem, with no obvious
+pattern. A setup that hardcodes one specific `clatd@ccmniN.service` will
+silently stop working the next time the modem picks a different name. So
+instead of hardcoding, [`clatd/50-clatd-percif`](clatd/50-clatd-percif) is a
+NetworkManager dispatcher script that asks ModemManager which interface
+currently backs the *connected* bearer, each time any interface goes up or
+down, and makes sure only the matching `clatd@<iface>.service` is running —
+stopping any other `clatd@ccmniN.service` left over from a previous name.
 
 ```sh
 sudo systemctl disable --now clatd.service
 sudo mkdir -p /etc/clatd
+echo 'v4-conncheck-enable=0' | sudo tee /etc/clatd/ccmni0.conf
 echo 'v4-conncheck-enable=0' | sudo tee /etc/clatd/ccmni1.conf
-sudo systemctl enable --now clatd@ccmni1.service
+echo 'v4-conncheck-enable=0' | sudo tee /etc/clatd/ccmni2.conf
 ```
 
-`v4-conncheck-enable=0` is the only override needed for real-world use: it
-tells clatd not to bail out just because Wi-Fi already has a working IPv4
-default route. Everything else (PLAT prefix discovery via DNS64, CLAT/TAYGA
-addressing) can use clatd's defaults.
+(Copy `v4-conncheck-enable=0` into a `/etc/clatd/<iface>.conf` for whichever
+interface names you've actually observed on your device — the dispatcher
+script only picks which unit to run, each per-interface unit still reads
+its own conf file. `v4-conncheck-enable=0` is the only override needed for
+real-world use: it tells clatd not to bail out just because Wi-Fi already
+has a working IPv4 default route.)
 
-**Also disable the package's NetworkManager dispatcher script.** `clatd`
-ships `/usr/lib/NetworkManager/dispatcher.d/50-clatd`, which unconditionally
-runs `systemctl restart clatd.service` (the *global* unit) on every
-interface up/down event — completely unaware that we've switched to the
-per-interface template instead. Since `clatd@.service` has
-`Conflicts=clatd.service` in its own unit file, every one of those restarts
-kills `clatd@ccmni1.service` within milliseconds of it starting, repeatedly,
-forever (confirmed via `journalctl`: our unit kept getting `code=killed,
-signal=TERM` seconds after each start, right as `clatd.service` logged
-`Started`). Disabling the global unit alone isn't enough — the dispatcher
-script calls `systemctl restart` directly, bypassing the "disabled" state
-entirely:
+**Disable the package's own NetworkManager dispatcher script and install
+this one instead** (do not run both):
 
 ```sh
 sudo chmod -x /usr/lib/NetworkManager/dispatcher.d/50-clatd
+sudo cp clatd/50-clatd-percif /etc/NetworkManager/dispatcher.d/50-clatd-percif
+sudo chmod +x /etc/NetworkManager/dispatcher.d/50-clatd-percif
 ```
 
-Without this, `clatd@ccmni1.service` never gets a chance to actually run to
-completion — it looks like the whole setup is broken/flapping, when the
-real issue is this one script fighting the systemd unit's own `Conflicts=`
-relationship.
+The package's own script unconditionally runs `systemctl restart
+clatd.service` (the *global* unit) on every interface up/down event,
+completely unaware that we've switched to the per-interface template. Since
+`clatd@.service` has `Conflicts=clatd.service` in its own unit file, every
+one of those restarts kills whichever `clatd@<iface>.service` is running,
+within milliseconds, repeatedly, forever (confirmed via `journalctl`: our
+unit kept getting `code=killed, signal=TERM` seconds after each start,
+right as `clatd.service` logged `Started`). Just disabling the global unit
+isn't enough — the dispatcher script calls `systemctl restart` directly,
+bypassing the "disabled" state entirely. Without fixing this, the whole
+setup looks broken/flapping, when the real issue is this one script
+fighting the systemd unit's own `Conflicts=` relationship.
 
-See `clatd/ccmni1.conf.example` in this repo for the config as deployed.
+There's no need to `systemctl enable` any specific `clatd@ccmniN.service` —
+the dispatcher script starts whichever one is currently correct, reactively,
+every time NetworkManager reports an interface change (including at boot,
+when the cellular connection first comes up). Enabling one specific
+interface's unit would only cause a mismatch the next time the modem picks
+a different `ccmniN`.
 
-Note the interface name (`ccmni1` vs `ccmni0` etc.) can change across
-reconnects/RAT changes on this modem — the per-interface systemd unit is
-tied to whatever name was correct at setup time, so if the modem starts
-using a different `ccmniN` after some change, the config/unit needs to be
-re-pointed at the new name.
+To confirm the dispatcher's logic works without waiting for a real network
+event, run it manually the way NetworkManager would:
+
+```sh
+sudo env DEVICE_IFACE=<cellular-nm-device> /etc/NetworkManager/dispatcher.d/50-clatd-percif <cellular-nm-device> up
+systemctl status 'clatd@*.service'   # should show the correct interface's unit ran
+```
 
 ### What CLAT could not fix (informational)
 
