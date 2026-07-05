@@ -219,6 +219,28 @@ tells clatd not to bail out just because Wi-Fi already has a working IPv4
 default route. Everything else (PLAT prefix discovery via DNS64, CLAT/TAYGA
 addressing) can use clatd's defaults.
 
+**Also disable the package's NetworkManager dispatcher script.** `clatd`
+ships `/usr/lib/NetworkManager/dispatcher.d/50-clatd`, which unconditionally
+runs `systemctl restart clatd.service` (the *global* unit) on every
+interface up/down event — completely unaware that we've switched to the
+per-interface template instead. Since `clatd@.service` has
+`Conflicts=clatd.service` in its own unit file, every one of those restarts
+kills `clatd@ccmni1.service` within milliseconds of it starting, repeatedly,
+forever (confirmed via `journalctl`: our unit kept getting `code=killed,
+signal=TERM` seconds after each start, right as `clatd.service` logged
+`Started`). Disabling the global unit alone isn't enough — the dispatcher
+script calls `systemctl restart` directly, bypassing the "disabled" state
+entirely:
+
+```sh
+sudo chmod -x /usr/lib/NetworkManager/dispatcher.d/50-clatd
+```
+
+Without this, `clatd@ccmni1.service` never gets a chance to actually run to
+completion — it looks like the whole setup is broken/flapping, when the
+real issue is this one script fighting the systemd unit's own `Conflicts=`
+relationship.
+
 See `clatd/ccmni1.conf.example` in this repo for the config as deployed.
 
 Note the interface name (`ccmni1` vs `ccmni0` etc.) can change across
