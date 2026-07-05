@@ -1,0 +1,169 @@
+# FLX1s: fixing mobile data over IPv6-only 5G NR
+
+Background and findings from debugging why the FuriPhone FLX1s had degraded/dead
+mobile data on T-Mobile (US Mobile), while an Android phone on the same account
+worked fine.
+
+## Summary
+
+- Mobile data being "slow" on 4G and totally dead on 5G both traced back to the
+  same root cause: `ofono2mm` (the ModemManager-over-oFono shim FuriOS uses)
+  never correctly reported IPv4/IPv6 bearer config to ModemManager/NetworkManager.
+- On this carrier, 5G NR is a genuinely **IPv6-only PDN** (no native IPv4 at
+  all). The phone still needs the *IPv6* side of the connection to be reported
+  correctly, which `ofono2mm` also got wrong.
+- `ofono2mm` patch (below) fixes all of that. After the patch, native IPv6
+  works correctly over both 4G and 5G, exactly like it does on Android.
+- Real usable IPv4 on the 5G NR PDN requires 464XLAT/NAT64 (CLAT). This
+  carrier does not appear to hand out a working, authorized NAT64 path to
+  this device (see "What CLAT could not fix" below) — so `clatd` is set up
+  and ready, but currently has nothing functional to talk to on 5G. It's
+  included here in case that changes, and because it's needed on any
+  IPv6-only PDN in general.
+
+## The `ofono2mm` bug
+
+File: `ofono2mm/mm_bearer.py`, method `ofono_context_changed`.
+
+Three separate bugs, all in how oFono's `ConnectionContext` property changes
+(`Settings` / `IPv6.Settings`) get translated into ModemManager's
+`Bearer.Ip4Config` / `Ip6Config`:
+
+1. **Missing prefix mapping.** oFono reports an IPv4 `Netmask` (e.g.
+   `255.255.255.0`) and an IPv6 `PrefixLength` (e.g. `64`), but the old code
+   never read either field into MM's `prefix` property. MM always saw
+   `prefix: 0`. NetworkManager then falls back to a legacy *classful* guess
+   for IPv4 (e.g. `/8` for a `48.x.x.x` address) instead of the real `/24` —
+   which sometimes "works" by accident and sometimes doesn't, depending on
+   the specific address. For IPv6, there's no such fallback, so the whole
+   `Ip6Config` block was silently treated as unusable.
+
+2. **Missing IPv6 method inference.** oFono never sends a `Method` field in
+   `IPv6.Settings` (only `Settings`/IPv4 gets one), so `Ip6Config.method`
+   stayed at `unknown` even when a real address was present. NetworkManager
+   won't configure an interface from a bearer reporting an unknown IP method.
+
+3. **Stale config never cleared.** The old code only ever *added* keys into
+   `Ip4Config`/`Ip6Config` — it never removed one that disappeared from a
+   later oFono update. If oFono reports an address once (even transiently,
+   e.g. during an initial dual-stack request that the network only partially
+   honors) and later updates to report no address at all (the network
+   settling on an IPv6-only PDN), the old code kept serving the first, stale
+   address forever. This is almost certainly the origin of the "gateway ==
+   address == stale IP, prefix 0" symptom that made this look unfixable
+   the first time it was investigated.
+
+The patch fixes all three: it maps `Netmask`/`PrefixLength` into `prefix`
+correctly, defaults IPv6 to `static` when a real address is present without
+an explicit method, and rebuilds `Ip4Config`/`Ip6Config` from scratch on every
+`Settings`/`IPv6.Settings` update instead of merging into old state.
+
+### Applying the patch
+
+The patch is against the exact FuriLabs `ofono2mm` source
+(`FuriLabs/ofono2mm` @ `3b02630`, matching package version
+`1.8.0+git20260520152015.3b02630.forky.production`). If the installed
+version differs, check it still applies cleanly (`patch -p1 --dry-run`)
+before using it — the surrounding code may have moved.
+
+```sh
+# On the device:
+sudo cp /usr/lib/ofono2mm/ofono2mm/mm_bearer.py /usr/lib/ofono2mm/ofono2mm/mm_bearer.py.orig-bak
+
+cd /tmp
+git clone --depth 1 https://github.com/FuriLabs/ofono2mm.git   # or just fetch mm_bearer.py directly
+cd ofono2mm
+patch -p1 < /path/to/patches/0001-ofono2mm-fix-ipv4-ipv6-bearer-config.patch
+
+sudo cp ofono2mm/mm_bearer.py /usr/lib/ofono2mm/ofono2mm/mm_bearer.py
+sudo systemctl restart ModemManager
+```
+
+Or, simpler — since this is a single pure-Python file, just edit the
+installed copy directly (back it up first) using the diff as a guide, then
+`systemctl restart ModemManager`.
+
+### Verifying it worked
+
+```sh
+mmcli -m 0        # find the modem index, usually 0
+mmcli -b 0        # after a fresh data connection, should show correct prefix
+                   # (e.g. /24 for IPv4, /64 for IPv6) instead of /0, and a
+                   # populated "IPv6 configuration" section
+```
+
+If NetworkManager doesn't pick up a fresh bearer after a RAT change (LTE <->
+NR) or after re-toggling 5G bands, force it:
+
+```sh
+sudo nmcli device disconnect <cellular-device>   # e.g. /ril_0
+sudo nmcli connection up <connection-name>        # e.g. "US Mobile"
+```
+
+If that hangs/times out, `sudo systemctl restart NetworkManager` and retry —
+NetworkManager occasionally gets stuck in `connecting (prepare)` after a RAT
+change and needs a kick. This is a separate NetworkManager-side issue, not
+something the `ofono2mm` patch addresses.
+
+## Setting up `clatd` (464XLAT)
+
+`clatd` (Tore Anderson's implementation) and `tayga` are both packaged in
+FuriOS's own repo, so this is just an apt install:
+
+```sh
+sudo apt-get install clatd
+```
+
+This installs both a global auto-detecting `clatd.service` and a templated
+`clatd@<interface>.service`. The global one auto-detects the PLAT-facing
+device and exits immediately if the system already has any IPv4 default
+route (e.g. from Wi-Fi) — which means it will never activate for cellular
+specifically while Wi-Fi is also connected, even though cellular still needs
+its own translated IPv4 path independent of Wi-Fi. So: disable the global
+one, use the interface-specific template instead, pointed at the cellular
+interface (find it via `mmcli -b 0 | grep interface`, typically `ccmni1` on
+this modem):
+
+```sh
+sudo systemctl disable --now clatd.service
+sudo mkdir -p /etc/clatd
+echo 'v4-conncheck-enable=0' | sudo tee /etc/clatd/ccmni1.conf
+sudo systemctl enable --now clatd@ccmni1.service
+```
+
+`v4-conncheck-enable=0` is the only override needed for real-world use: it
+tells clatd not to bail out just because Wi-Fi already has a working IPv4
+default route. Everything else (PLAT prefix discovery via DNS64, CLAT/TAYGA
+addressing) can use clatd's defaults.
+
+See `clatd/ccmni1.conf.example` in this repo for the config as deployed.
+
+Note the interface name (`ccmni1` vs `ccmni0` etc.) can change across
+reconnects/RAT changes on this modem — the per-interface systemd unit is
+tied to whatever name was correct at setup time, so if the modem starts
+using a different `ccmniN` after some change, the config/unit needs to be
+re-pointed at the new name.
+
+### What CLAT could not fix (informational)
+
+With the `ofono2mm` patch in place, `clatd` starts cleanly and finds a PLAT
+prefix via DNS64 — but real IPv4 traffic through it never got a TCP or UDP
+response, on *any* NAT64 destination tried:
+
+- Both DNS64-discovered prefixes (the carrier's own, and the RFC 6052
+  well-known `64:ff9b::/96`)
+- An independent, reputable third-party public NAT64 provider
+  (`nat64.net`/kasperd.dk)
+
+All four showed the identical pattern: SYN packets confirmed leaving the
+device (via `tcpdump`), zero replies ever received. ICMP occasionally got a
+reply on some of them; TCP/UDP never did. Meanwhile plain native IPv6 TCP to
+a normal destination worked perfectly on the same connection. This points to
+the carrier's network filtering/blocking NAT64-shaped traffic in general
+(unless it's their own PCO-authorized session, which this device never
+receives — `RADIO_DATA_IND_PCO_DATA`/`RADIO_IND_PCO_DATA` never fires,
+confirmed by a small diagnostic patch to `ofono-binder-plugin`, not included
+here since it led nowhere and was reverted).
+
+This looks like a carrier network-side issue rather than anything fixable
+from the device. `clatd` is left configured and ready in case that changes.

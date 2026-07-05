@@ -1,0 +1,12 @@
+# Deployed at /etc/clatd/ccmni1.conf on the FLX1s.
+#
+# Interface name matches whatever `mmcli -b <n> | grep interface` reports for
+# the cellular bearer at the time this was set up - it can change to ccmni0
+# or another ccmniN across reconnects/RAT changes, in which case this file
+# (and the clatd@<interface>.service unit it's paired with) needs to move to
+# match the new name.
+#
+# See ../README.md for the rest of the setup steps and why this is the only
+# override needed.
+
+v4-conncheck-enable=0
