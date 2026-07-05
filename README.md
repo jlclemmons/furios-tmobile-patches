@@ -1,8 +1,9 @@
-# FLX1s: fixing mobile data over IPv6-only 5G NR
+# FLX1s: fixing mobile data and signal reporting on T-Mobile
 
 Background and findings from debugging why the FuriPhone FLX1s had degraded/dead
 mobile data on T-Mobile (US Mobile), while an Android phone on the same account
-worked fine.
+worked fine — plus a related signal-strength reporting bug on 5G NR found
+while poking around the same modem stack.
 
 ## Summary
 
@@ -20,6 +21,10 @@ worked fine.
   and ready, but currently has nothing functional to talk to on 5G. It's
   included here in case that changes, and because it's needed on any
   IPv6-only PDN in general.
+- Separately: signal quality on 5G NR was permanently stuck at 1%, even with
+  good real signal. That one's a plain variable-name typo in
+  `ofono-binder-plugin` (the RIL/binder glue, a different, lower-level
+  component than `ofono2mm`) — also patched, see below.
 
 ## The `ofono2mm` bug
 
@@ -104,6 +109,84 @@ If that hangs/times out, `sudo systemctl restart NetworkManager` and retry —
 NetworkManager occasionally gets stuck in `connecting (prepare)` after a RAT
 change and needs a kick. This is a separate NetworkManager-side issue, not
 something the `ofono2mm` patch addresses.
+
+## The `ofono-binder-plugin` signal-strength bug (5G NR stuck at 1%)
+
+File: `src/binder_netreg.c`, functions `binder_netreg_get_signal_strength_dbm`
+and `binder_netreg_get_signal_strength_dbm_aidl` (the HIDL and AIDL variants
+of the same logic — both have the identical bug).
+
+Both functions compute `rssi`/`rscp`/`rsrp` from whichever radio-technology
+signal struct is populated (GSM/LTE/WCDMA/TD-SCDMA/NR), then pick whichever
+one is actually valid and convert it to dBm:
+
+```c
+if (rssi >= RSCP_MIN) {
+    return binder_netreg_dbm_from_rssi(rssi);
+} else if (rscp >= RSCP_MIN) {
+    return binder_netreg_dbm_from_rscp(rssi);   // bug: passes rssi, not rscp
+} else if (rsrp >= RSRP_MIN) {
+    return binder_netreg_dbm_from_rsrp(rssi);   // bug: passes rssi, not rsrp
+} else {
+    return -140;
+}
+```
+
+The last two branches pass the wrong local variable — `rssi` instead of
+`rscp`/`rsrp`. This is invisible on LTE/GSM/WCDMA, since those set `rssi`
+directly and the first branch fires before the buggy ones are ever reached.
+On 5G NR, only `nr->ssRsrp` gets populated (there's no NR-specific `rssi`),
+so the code falls into the third branch — and then calls
+`binder_netreg_dbm_from_rsrp(rssi)` with `rssi` still unset (`-1`), which
+fails that function's own range check and returns the "no signal" sentinel
+(`-140` dBm) every single time, regardless of actual signal quality. That
+gets floored to 1% by the dBm-to-percentage conversion. Fixed by passing
+`rscp`/`rsrp` instead of `rssi` in those two branches (both HIDL and AIDL
+copies) — a 4-line diff.
+
+### Applying the patch
+
+Against the same commit as the (reverted) diagnostic PCO patch mentioned
+below: `FuriLabs/ofono-binder-plugin` @ `122c4370` (branch `forky`), matching
+installed package `ofono-binder-plugin` `1.1.22-6+git20260213021407.122c437.forky.production`.
+This one loads into `oFono` core itself (not just `ModemManager`), so a bad
+build risks calls/SMS/data all together, not just data — back up the
+installed `.so` first and be ready to roll back.
+
+```sh
+sudo apt-get install build-essential pkg-config git \
+  libgbinder-dev libgbinder-radio-dev libglibutil-dev libmce-glib-dev \
+  libupower-glib-dev libglib2.0-dev ofono-dev libdbus-1-dev \
+  libofonobinderpluginext-dev
+
+git clone --branch forky https://github.com/FuriLabs/ofono-binder-plugin.git
+cd ofono-binder-plugin
+patch -p1 < /path/to/patches/0002-ofono-binder-plugin-fix-nr-signal-strength.patch
+make -j$(nproc)
+
+sudo cp /usr/lib/aarch64-linux-gnu/ofono/plugins/binderplugin.so \
+        /usr/lib/aarch64-linux-gnu/ofono/plugins/binderplugin.so.orig-bak
+sudo cp build/release/binderplugin.so \
+        /usr/lib/aarch64-linux-gnu/ofono/plugins/binderplugin.so
+sudo systemctl restart ofono.service
+```
+
+All the native `-dev` packages needed to build this are in FuriOS's own repo
+at versions matching the installed runtime libs exactly, so a native
+on-device build (as above) is simpler and safer than cross-compiling —
+no ABI-matching guesswork.
+
+### Verifying it worked
+
+```sh
+mmcli -m 0 | grep -i 'signal quality'   # should show a real, fluctuating value
+                                          # (not stuck at 1%, and not a
+                                          # suspicious constant 100% either)
+```
+
+Check on both LTE and 5G NR — LTE should be unaffected (it already worked
+before the patch), and NR should now report real values instead of a
+permanent 1%.
 
 ## Setting up `clatd` (464XLAT)
 
