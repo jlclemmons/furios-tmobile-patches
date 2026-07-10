@@ -110,6 +110,116 @@ NetworkManager occasionally gets stuck in `connecting (prepare)` after a RAT
 change and needs a kick. This is a separate NetworkManager-side issue, not
 something the `ofono2mm` patch addresses.
 
+## Two `ofono2mm` bugs found while trying to use the carrier's single-APN model
+
+Background: this carrier (US Mobile on T-Mobile) provisions phones with one
+APN, `wholesale`, that's meant to carry default internet + SUPL + MMS all
+together (confirmed by carrier support, and this is exactly how a stock
+Android phone on the same line is configured). The FLX1s already uses
+`wholesale` successfully as its **MMS** APN (a separate oFono context, see
+`context2` in typical output), but switching **data** to `wholesale` reliably
+failed. Investigating that turned up two real bugs in `ofono2mm`, fixed
+below — but switching data to `wholesale` still doesn't fully work after
+both fixes (see "What's still unresolved" below), so this is a partial
+result, not a complete fix. Data currently stays on the carrier's native
+`fast.t-mobile.com` APN, which works fine.
+
+### Bug 1: `Disconnect()` crashes on a dict mutated during iteration
+
+File: `ofono2mm/mm_modem_simple.py`, method `Disconnect`.
+
+```python
+if path == '/':
+    for b in self.mm_modem.bearers:
+        try:
+            await self.mm_modem.bearers[b].doDisconnect()
+        ...
+```
+
+`doDisconnect()` awaits, and while it's suspended another coroutine (e.g. a
+fresh `Connect()` call from an APN switch, which creates a new bearer) can
+add or remove an entry in `self.mm_modem.bearers` — a plain `dict` being
+iterated directly. Python raises `RuntimeError: dictionary changed size
+during iteration`, which aborts the whole `Disconnect()` call partway
+through. The old bearer for the previous APN is left registered and
+half-torn-down, and NetworkManager sees this as data connectivity flapping.
+
+Confirmed via `ModemManager.service` logs during a live APN switch:
+```
+Service interface raised an exception
+Traceback (most recent call last):
+  File ".../mm_modem_simple.py", line 189, in Disconnect
+    for b in self.mm_modem.bearers:
+RuntimeError: dictionary changed size during iteration
+```
+
+Fixed by iterating a `list(...)` snapshot of the keys and re-checking each
+bearer still exists (via `.get()`) before awaiting its disconnect, since a
+previous iteration's await can remove a later key out from under us too.
+
+Patch: [`patches/0003-ofono2mm-fix-disconnect-dict-mutation-crash.patch`](patches/0003-ofono2mm-fix-disconnect-dict-mutation-crash.patch)
+(applies cleanly on its own, no dependency on patch 0001).
+
+### Bug 2: a bearer's own reconnect logic fights its own connection attempt
+
+File: `ofono2mm/mm_bearer.py`, methods `doConnect` and `ofono_context_changed`.
+
+`doConnect()` re-activates a context by bouncing its `Active` property
+(`False`, then set `Protocol`, then `True`). Separately,
+`ofono_context_changed()` watches for the context's `Active` property
+dropping to `False` *unexpectedly* (i.e. not as part of a deliberate
+`doDisconnect()`, which sets `self.disconnecting = True` first) and, if so,
+kicks off a competing reconnect via
+`network_manager_set_apn(force=True)`.
+
+`doConnect()` never set `self.disconnecting = True` around its own
+`Active=False` step — so its own, entirely intentional bounce looked
+identical to an unexpected drop, and every `doConnect()` call raced against
+a `reconnect_task` it had unknowingly spawned against itself. Confirmed via
+`ofono` binder-debug logs (`ofonod -d '*'`): a context would activate
+successfully at the RIL level (`setupDataCall` returning a valid IP), then
+immediately get torn back down by ofono2mm itself
+(`deactivateDataCall`) — a self-inflicted activate/deactivate loop that
+repeated forever, which is what made switching the data APN to `wholesale`
+consistently fail with NetworkManager errors like *"base network connection
+was interrupted"*.
+
+Fixed by setting `self.disconnecting = True` before the bounce (mirroring
+what `doDisconnect()` already does) and clearing it in a `finally` as a
+safety net — `ofono_context_changed()` already auto-clears the flag once it
+observes `Active` return to `True`, so this is enough to make `doConnect()`'s
+own bounce transparent to the unexpected-drop check.
+
+Patch: [`patches/0004-ofono2mm-fix-reconnect-storm-on-context-active-bounce.patch`](patches/0004-ofono2mm-fix-reconnect-storm-on-context-active-bounce.patch)
+(depends on patch 0001 — apply 0001 first, then 0004, since 0004's context
+lines assume 0001's `Ip4Config`/`Ip6Config` rewrite is already in place).
+
+### Applying patches 0003 and 0004
+
+Same procedure as patch 0001 above — `ofono2mm/mm_modem_simple.py` and
+`ofono2mm/mm_bearer.py` are both pure Python, so the simplest approach is to
+back up the installed copies and edit them directly using the diffs as a
+guide, or clone upstream, apply in order (`0001`, then `0003` and `0004`,
+order between 0003/0004 doesn't matter since they touch different files),
+copy both files over, and `sudo systemctl restart ModemManager`.
+
+### What's still unresolved
+
+With both patches applied, the activate/deactivate **loop** is gone — a
+`wholesale` data activation attempt now fails once instead of oscillating
+forever. But it still fails: NetworkManager reports *"base network
+connection was interrupted"* on a fresh, clean attempt (tested repeatedly
+after a full reboot, with both fixes confirmed present and no other
+activation in flight). So there's at least one more cause blocking
+`wholesale` as the data APN beyond these two bugs. Separately — and this may
+or may not be related — NetworkManager itself was observed getting stuck in
+`connecting (prepare)` indefinitely on several occasions during this
+investigation, confirmed via `ofono2mm -v` logs showing NetworkManager never
+even calling `Connect()` on the ModemManager Simple interface (only
+repeated `Disconnect()` calls); recovered with `nmcli device disconnect
+/ril_0` or a full reboot. Left as an open investigation; data on
+`fast.t-mobile.com` and MMS on `wholesale` both work fine in the meantime.
+
 ## The `ofono-binder-plugin` signal-strength bug (5G NR stuck at 1%)
 
 File: `src/binder_netreg.c`, functions `binder_netreg_get_signal_strength_dbm`

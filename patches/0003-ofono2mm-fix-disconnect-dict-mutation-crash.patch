@@ -1,0 +1,23 @@
+--- a/ofono2mm/mm_modem_simple.py
++++ b/ofono2mm/mm_modem_simple.py
+@@ -186,9 +186,18 @@
+         ofono2mm_print(f"Disconnecting object path {path}", self.verbose)
+
+         if path == '/':
+-            for b in self.mm_modem.bearers:
++            # Iterate over a snapshot of the keys: doDisconnect() awaits, and during
++            # that await another coroutine (e.g. an APN switch creating/removing a
++            # bearer) can mutate self.mm_modem.bearers, which otherwise raises
++            # "dictionary changed size during iteration" and aborts the disconnect,
++            # leaving the old bearer up and NM stuck in an activate/deactivate loop.
++            for b in list(self.mm_modem.bearers):
++                bearer = self.mm_modem.bearers.get(b)
++                if bearer is None:
++                    # bearer was removed while we were awaiting a previous disconnect
++                    continue
+                 try:
+-                    await self.mm_modem.bearers[b].doDisconnect()
++                    await bearer.doDisconnect()
+                 except Exception as e:
+                     ofono2mm_print(f"Failed to disconnect bearer {path}: {e}", self.verbose)
+         elif path in self.mm_modem.bearers:
