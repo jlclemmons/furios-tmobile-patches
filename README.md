@@ -112,10 +112,13 @@ something the `ofono2mm` patch addresses.
 
 ## Two `ofono2mm` bugs found while trying to use the carrier's single-APN model
 
-Background: this carrier (US Mobile on T-Mobile) provisions phones with one
-APN, `wholesale`, that's meant to carry default internet + SUPL + MMS all
-together (confirmed by carrier support, and this is exactly how a stock
-Android phone on the same line is configured). The FLX1s already uses
+Background: this carrier (US Mobile, an MVNO riding T-Mobile's network) provisions
+phones with one APN, `wholesale`, that's meant to carry default internet + SUPL +
+MMS all together (confirmed by carrier support, and this is exactly how a stock
+Android phone on the same line is configured). `wholesale` is an MVNO-specific
+gateway APN, not a T-Mobile-postpaid one — it only applies if you're on US Mobile
+or a similar T-Mobile MVNO that provisions this way; direct T-Mobile customers
+and other MVNOs will have a different single-APN name (or none at all). The FLX1s already uses
 `wholesale` successfully as its **MMS** APN (a separate oFono context, see
 `context2` in typical output), but switching **data** to `wholesale` reliably
 failed. Investigating that turned up two real bugs in `ofono2mm`, fixed
