@@ -530,18 +530,14 @@ reconnect-storm notes below). Both files need to be installed together;
 `50-clatd-percif` exits immediately if the handler isn't present/executable
 at `/usr/libexec/clatd-percif-handler`.
 
-The package's own script unconditionally runs `systemctl restart
-clatd.service` (the *global* unit) on every interface up/down event,
-completely unaware that we've switched to the per-interface template. Since
-`clatd@.service` has `Conflicts=clatd.service` in its own unit file, every
-one of those restarts kills whichever `clatd@<iface>.service` is running,
-within milliseconds, repeatedly, forever (confirmed via `journalctl`: our
-unit kept getting `code=killed, signal=TERM` seconds after each start,
-right as `clatd.service` logged `Started`). Just disabling the global unit
-isn't enough — the dispatcher script calls `systemctl restart` directly,
-bypassing the "disabled" state entirely. Without fixing this, the whole
-setup looks broken/flapping, when the real issue is this one script
-fighting the systemd unit's own `Conflicts=` relationship.
+(Why this matters at all: the package's own script unconditionally runs
+`systemctl restart clatd.service` — the *global* unit — on every interface
+up/down event, completely unaware we've switched to the per-interface
+template. Confirmed via `journalctl` before masking was in place: our unit
+kept getting `code=killed, signal=TERM` seconds after each start, right as
+`clatd.service` logged `Started` — repeatedly, forever, every single
+reconnect. Without masking, the whole setup looks broken/flapping, when
+the real issue is just this one systemd `Conflicts=` relationship.)
 
 There's no need to `systemctl enable` any specific `clatd@ccmniN.service` —
 the dispatcher script starts whichever one is currently correct, reactively,
@@ -667,26 +663,41 @@ relying on all of it already being in place:
   `ip -6 rule` it installs) and, if not, adds a corrected route for the
   actual discovered prefix and restarts it once.
 
-**Known remaining gap:** that last watcher is reliable after a single,
-isolated reconnect, but under *rapid, closely-spaced* reconnect churn
-(e.g. a full `nmcli connection down` + `up` cycle, which fires several
-interface events in quick succession) it can still lose the race and leave
-`clatd` self-identified with Wi-Fi's address instead of cellular's — worth
-revisiting, but see next paragraph for why it wasn't chased further this
-session. **This got slightly more likely, not less, after splitting the
-dispatcher into a trampoline + backgrounded
-[`clatd-percif-handler`](clatd/clatd-percif-handler) (2026-07-12, per
-review feedback that the old inline `sleep`-based retry loops could delay
-nm-dispatcher's processing of the next interface event)** — previously,
-those loops running synchronously inside the dispatcher script incidentally
-throttled how fast overlapping invocations could pile up, since
-nm-dispatcher processes scripts for an event serially. Now that the
-dispatcher returns near-instantly, closely-spaced up/down events can launch
-multiple `clatd-percif-handler` instances genuinely concurrently. Nothing
-in the handler script guards against that (no lockfile/flock) — worth
-adding if the race above turns out to matter in practice, not done here
-since it wasn't the ask and this device's actual current blocker (below)
-makes it moot for now regardless.
+**Known remaining gap (partially addressed 2026-07-12):** that last watcher
+was reliable after a single, isolated reconnect, but under *rapid,
+closely-spaced* reconnect churn it could lose the race and leave `clatd`
+self-identified with Wi-Fi's address instead of cellular's.
+
+Splitting the dispatcher into a trampoline + backgrounded
+[`clatd-percif-handler`](clatd/clatd-percif-handler) (same date, per review
+feedback that the old inline `sleep`-based retry loops could delay
+nm-dispatcher's processing of the next interface event — see the install
+section above) made this *more* likely, not less, at first: the old
+synchronous loops incidentally throttled how fast overlapping invocations
+could pile up, since nm-dispatcher processes scripts for an event serially.
+With the dispatcher returning near-instantly instead, closely-spaced
+up/down events could launch multiple `clatd-percif-handler` instances
+genuinely concurrently. **Confirmed this actually happens and actually
+matters**, live on the phone during a real reconnect-storm episode the same
+day: found 4-5 concurrent handler instances piled up, each restarting
+`clatd@<iface>.service` and racing to install the fwmark `ip -6 rule` —
+left **5 stale duplicate rule entries** with different (stale) source
+addresses after the storm settled, plus `clatd`'s nftables table missing
+entirely despite `systemctl` reporting the unit "active". (Manual recovery
+in that state: `systemctl stop clatd@<iface>.service`, delete every
+leftover `ip -6 rule ... fwmark 0xc1a7 lookup 49575` by hand, confirm no
+stray `clat` interface or `inet clatd` nftables table, then start fresh.)
+
+Fixed the concurrency itself with a non-blocking `flock` single-instance
+lock in `clatd-percif-handler` — confirmed the fix works (a second trigger
+fired 0.3s after the first exits immediately instead of piling on, first
+instance runs uninterrupted). That should make the underlying
+address-selection race substantially less likely too, since handler runs
+are now serialized instead of stepping on each other — but the original
+narrow scenario (does the watcher itself still occasionally lose the race
+even one-at-a-time under very tight churn) hasn't been specifically
+re-tested in isolation since the lock went in, so treat that part as
+improved-but-not-reverified rather than fully closed.
 
 **Why this wasn't pushed further today:** even with the address manually
 confirmed correct, real TCP through the translator still doesn't get a
