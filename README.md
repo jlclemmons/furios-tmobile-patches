@@ -466,7 +466,11 @@ down, and makes sure only the matching `clatd@<iface>.service` is running —
 stopping any other `clatd@ccmniN.service` left over from a previous name.
 
 ```sh
-sudo systemctl disable --now clatd.service
+sudo systemctl mask --now clatd.service
+sudo cp clatd/50-clatd-percif /etc/NetworkManager/dispatcher.d/50-clatd-percif
+sudo chmod +x /etc/NetworkManager/dispatcher.d/50-clatd-percif
+sudo cp clatd/clatd-percif-handler /usr/libexec/clatd-percif-handler
+sudo chmod +x /usr/libexec/clatd-percif-handler
 ```
 
 `clatd@.service` hardcodes `-c /etc/clatd/%i.conf` and **refuses to start at
@@ -482,16 +486,35 @@ every time it runs, for whatever interface is currently in use — see
 below for what it writes and why. No manual per-interface file management
 needed any more.
 
-**Disable the package's own NetworkManager dispatcher script and install
-this one instead** (do not run both):
+**Masking `clatd.service` (rather than `chmod -x` on the package's own
+`50-clatd` dispatcher script) is what neutralizes the conflict with our
+per-interface units, and it's what we use as of 2026-07-12** — per
+review feedback (Bardia), a raw file-permission override on a
+package-owned file is awkward to ship in Debian packaging (needs a
+diversion or file-state override to survive `dpkg` reinstalling the
+original permissions). Masking is a normal, packageable systemd
+operation instead (a maintainer script doing `systemctl mask` on
+install, `systemctl unmask` on remove).
 
-```sh
-sudo chmod -x /usr/lib/NetworkManager/dispatcher.d/50-clatd
-sudo cp clatd/50-clatd-percif /etc/NetworkManager/dispatcher.d/50-clatd-percif
-sudo chmod +x /etc/NetworkManager/dispatcher.d/50-clatd-percif
-sudo cp clatd/clatd-percif-handler /usr/libexec/clatd-percif-handler
-sudo chmod +x /usr/libexec/clatd-percif-handler
-```
+An earlier idea — leaving `50-clatd` itself alone (`+x`) but overriding
+`clatd.service`'s `ExecStart=` to a no-op (`/usr/bin/true`) via a
+`/usr/lib/systemd/system/clatd.service.d/` drop-in) — was tried and
+**does not work**: `clatd@.service` declares `Conflicts=clatd.service`,
+and `Conflicts=` is enforced bidirectionally at the unit-activation
+level, independent of what the started unit's `ExecStart` actually
+does. Verified on-device: with the stub in place, `systemctl restart
+clatd.service` (what `50-clatd` calls) still killed the running
+`clatd@<iface>.service` instance immediately, before the stubbed
+`ExecStart` even mattered. Masking works instead because a masked
+unit's start transaction is rejected outright (`Unit clatd.service is
+masked`) — systemd never gets far enough to resolve the `Conflicts=`
+relationship at all. Verified with the exact call `50-clatd` makes
+(`systemctl --no-block restart clatd.service`, as root): fails
+immediately with exit 1, zero effect on the running per-interface
+instance. `50-clatd` itself needs no changes and can stay installed
+and executable — masking `clatd.service` makes every one of its
+`systemctl restart clatd.service` calls a harmless no-op regardless of
+how often it fires.
 
 `50-clatd-percif` itself is a thin dispatcher trampoline — it only does
 cheap synchronous checks (which interface/event this is) and then launches
@@ -688,10 +711,11 @@ sudo chmod +x /usr/libexec/clatd-percif-handler
 ```
 
 (If you already have the older version of `50-clatd-percif` installed from
-earlier in this doc, this replaces it — same install location, same
-`chmod -x` requirement on the package's own `50-clatd` script. As of
+earlier in this doc, this replaces it — same install location. As of
 2026-07-12 the actual logic moved out to `clatd-percif-handler` under
-`/usr/libexec`, launched detached — see the install section above for why.)
+`/usr/libexec`, launched detached — see the install section above for why.
+`clatd.service` should already be masked from that section too — masking
+is a one-time step, not something to redo here.)
 
 ### Verifying it worked
 

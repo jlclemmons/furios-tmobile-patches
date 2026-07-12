@@ -19,6 +19,20 @@
 # Keeping all the slow work here, run detached, means the dispatcher
 # script itself only ever does cheap, synchronous guard checks before
 # handing off.
+#
+# Non-blocking single-instance lock: during rapid NM flapping (e.g. the
+# reconnect-storm bug documented in the README) the dispatcher can launch a
+# new instance of this script every couple seconds while an older one is
+# still in its ~20s watch loop. Confirmed on-device 2026-07-12 - four
+# instances piled up concurrently during a live flap, each restarting
+# clatd@<iface>.service and fighting over routes, adding real extra
+# instability on top of whatever caused the flap in the first place. Skip
+# (rather than queue/wait) if another instance already holds the lock -
+# whichever invocation runs next will see current state when it actually
+# runs regardless of what it was triggered by, so a skipped invocation
+# isn't lost information, just redundant work avoided.
+exec 9>/run/clatd-percif-handler.lock
+flock -n 9 || exit 0
 
 which mmcli > /dev/null 2>&1 || exit 0
 which systemctl > /dev/null 2>&1 || exit 0
