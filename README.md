@@ -489,7 +489,23 @@ this one instead** (do not run both):
 sudo chmod -x /usr/lib/NetworkManager/dispatcher.d/50-clatd
 sudo cp clatd/50-clatd-percif /etc/NetworkManager/dispatcher.d/50-clatd-percif
 sudo chmod +x /etc/NetworkManager/dispatcher.d/50-clatd-percif
+sudo cp clatd/clatd-percif-handler /usr/libexec/clatd-percif-handler
+sudo chmod +x /usr/libexec/clatd-percif-handler
 ```
+
+`50-clatd-percif` itself is a thin dispatcher trampoline — it only does
+cheap synchronous checks (which interface/event this is) and then launches
+[`clatd/clatd-percif-handler`](clatd/clatd-percif-handler) detached (`&`)
+under `/usr/libexec` for the actual work. That work involves several
+`sleep`-based retry loops (waiting for ModemManager to report the bearer,
+waiting for the interface's address, a 20s address-correction watcher), and
+NetworkManager/nm-dispatcher processes dispatcher scripts for interface
+events serially — a slow dispatcher script can delay it from even starting
+the *next* event, which matters here specifically since this device's
+cellular link is prone to rapid up/down flapping during reconnects (see the
+reconnect-storm notes below). Both files need to be installed together;
+`50-clatd-percif` exits immediately if the handler isn't present/executable
+at `/usr/libexec/clatd-percif-handler`.
 
 The package's own script unconditionally runs `systemctl restart
 clatd.service` (the *global* unit) on every interface up/down event,
@@ -634,7 +650,20 @@ isolated reconnect, but under *rapid, closely-spaced* reconnect churn
 interface events in quick succession) it can still lose the race and leave
 `clatd` self-identified with Wi-Fi's address instead of cellular's — worth
 revisiting, but see next paragraph for why it wasn't chased further this
-session.
+session. **This got slightly more likely, not less, after splitting the
+dispatcher into a trampoline + backgrounded
+[`clatd-percif-handler`](clatd/clatd-percif-handler) (2026-07-12, per
+review feedback that the old inline `sleep`-based retry loops could delay
+nm-dispatcher's processing of the next interface event)** — previously,
+those loops running synchronously inside the dispatcher script incidentally
+throttled how fast overlapping invocations could pile up, since
+nm-dispatcher processes scripts for an event serially. Now that the
+dispatcher returns near-instantly, closely-spaced up/down events can launch
+multiple `clatd-percif-handler` instances genuinely concurrently. Nothing
+in the handler script guards against that (no lockfile/flock) — worth
+adding if the race above turns out to matter in practice, not done here
+since it wasn't the ask and this device's actual current blocker (below)
+makes it moot for now regardless.
 
 **Why this wasn't pushed further today:** even with the address manually
 confirmed correct, real TCP through the translator still doesn't get a
@@ -654,11 +683,15 @@ sudo nmcli connection up <cellular-connection-uuid>
 
 sudo cp clatd/50-clatd-percif /etc/NetworkManager/dispatcher.d/50-clatd-percif
 sudo chmod +x /etc/NetworkManager/dispatcher.d/50-clatd-percif
+sudo cp clatd/clatd-percif-handler /usr/libexec/clatd-percif-handler
+sudo chmod +x /usr/libexec/clatd-percif-handler
 ```
 
 (If you already have the older version of `50-clatd-percif` installed from
 earlier in this doc, this replaces it — same install location, same
-`chmod -x` requirement on the package's own `50-clatd` script.)
+`chmod -x` requirement on the package's own `50-clatd` script. As of
+2026-07-12 the actual logic moved out to `clatd-percif-handler` under
+`/usr/libexec`, launched detached — see the install section above for why.)
 
 ### Verifying it worked
 
