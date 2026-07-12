@@ -1,12 +1,16 @@
-# Deploy this at /etc/clatd/<iface>.conf for each ccmniN interface name
-# you've observed on your device (e.g. /etc/clatd/ccmni0.conf,
-# /etc/clatd/ccmni1.conf, /etc/clatd/ccmni2.conf - the cellular bearer's
-# interface name isn't fixed and changes across reconnects/RAT changes on
-# this modem). 50-clatd-percif picks which clatd@<iface>.service to run
-# dynamically at dispatch time, but each per-interface unit still reads its
-# own conf file, so every name you might see needs one of these.
+# OBSOLETE as of 2026-07-12 - kept for reference only.
 #
-# See ../README.md for the rest of the setup steps and why this is the only
-# override needed.
+# This used to need manual deployment at /etc/clatd/<iface>.conf for every
+# ccmniN interface name observed on the device, since the interface name
+# isn't fixed and clatd@.service hard-fails if its conf file doesn't exist.
+# That didn't scale (new names kept appearing - ccmni0, ccmni1, ccmni2, then
+# ccmni3 - with no sign that's the full list), so 50-clatd-percif now writes
+# this file itself, on demand, for whatever interface is actually in use
+# each time it runs. See ../README.md, "Making the routing fixes persist".
+#
+# The content it generates is equivalent to this, plus a dns64-servers=
+# line pointing straight at the carrier's own resolvers (see the README for
+# why that line matters - it's not just a nice-to-have):
 
 v4-conncheck-enable=0
+dns64-servers=fd00:976a::9,fd00:976a::10

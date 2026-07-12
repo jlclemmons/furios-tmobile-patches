@@ -16,15 +16,27 @@ while poking around the same modem stack.
 - `ofono2mm` patch (below) fixes all of that. After the patch, native IPv6
   works correctly over both 4G and 5G, exactly like it does on Android.
 - Real usable IPv4 on the 5G NR PDN requires 464XLAT/NAT64 (CLAT). This
-  carrier does not appear to hand out a working, authorized NAT64 path to
-  this device (see "What CLAT could not fix" below) — so `clatd` is set up
-  and ready, but currently has nothing functional to talk to on 5G. It's
-  included here in case that changes, and because it's needed on any
-  IPv6-only PDN in general.
+  looked carrier-broken for a long time, but turned out to be mostly a
+  **local** bug: this device is always Wi-Fi + cellular dual-connected, and
+  its cellular default route is deliberately lower-priority, so anything
+  only reachable via cellular (the carrier's own DNS64 resolvers, the NAT64
+  translator's prefix) silently fell through to Wi-Fi's route and vanished.
+  Fixed and made to persist across reconnects (see the `clatd` section
+  below) — `clatd` now reliably discovers the real prefix and configures
+  itself correctly. What's left is narrower and still unexplained: even
+  with everything above confirmed correct, real TCP through the translator
+  gets no response, while ICMP to it does.
 - Separately: signal quality on 5G NR was permanently stuck at 1%, even with
   good real signal. That one's a plain variable-name typo in
   `ofono-binder-plugin` (the RIL/binder glue, a different, lower-level
   component than `ofono2mm`) — also patched, see below.
+- MMS was blocked on 5G NR because oFono core's MMS-context address code
+  (a different, C-level component from `ofono2mm`) only ever wired up IPv4
+  for the MMS bearer, with no IPv6 equivalent — so on this carrier's
+  IPv6-only MMS APN the interface never got a usable address at all. Fixed,
+  see "The oFono core bug" below. A related bug in `mmsd`'s own route
+  helper (picking a route source address with no regard for IP family) was
+  found and fixed while verifying that end-to-end.
 
 ## The `ofono2mm` bug
 
@@ -455,18 +467,20 @@ stopping any other `clatd@ccmniN.service` left over from a previous name.
 
 ```sh
 sudo systemctl disable --now clatd.service
-sudo mkdir -p /etc/clatd
-echo 'v4-conncheck-enable=0' | sudo tee /etc/clatd/ccmni0.conf
-echo 'v4-conncheck-enable=0' | sudo tee /etc/clatd/ccmni1.conf
-echo 'v4-conncheck-enable=0' | sudo tee /etc/clatd/ccmni2.conf
 ```
 
-(Copy `v4-conncheck-enable=0` into a `/etc/clatd/<iface>.conf` for whichever
-interface names you've actually observed on your device — the dispatcher
-script only picks which unit to run, each per-interface unit still reads
-its own conf file. `v4-conncheck-enable=0` is the only override needed for
-real-world use: it tells clatd not to bail out just because Wi-Fi already
-has a working IPv4 default route.)
+`clatd@.service` hardcodes `-c /etc/clatd/%i.conf` and **refuses to start at
+all** if that file doesn't exist yet (`Config file passed on cmdline doesn't
+exist`) — and since the interface name isn't a small fixed set (we've now
+observed `ccmni0`, `ccmni1`, `ccmni2`, *and* `ccmni3` across reconnects, with
+no sign that's the full list), pre-creating a handful of `.conf` files by
+hand doesn't scale; the first time the modem picks a name you haven't
+created one for, `clatd` just fails outright. **As of 2026-07-12 the
+dispatcher script itself creates `/etc/clatd/<iface>.conf` on demand**,
+every time it runs, for whatever interface is currently in use — see
+["Making the routing fixes persist"](#making-the-routing-fixes-persist-2026-07-12)
+below for what it writes and why. No manual per-interface file management
+needed any more.
 
 **Disable the package's own NetworkManager dispatcher script and install
 this one instead** (do not run both):
@@ -505,31 +519,167 @@ sudo env DEVICE_IFACE=<cellular-nm-device> /etc/NetworkManager/dispatcher.d/50-c
 systemctl status 'clatd@*.service'   # should show the correct interface's unit ran
 ```
 
-### What CLAT could not fix (informational)
+### 2026-07-12 REFRAME — most of "CLAT could not fix" above was a local bug, not the carrier
 
-With the `ofono2mm` patch in place, `clatd` starts cleanly and finds a PLAT
-prefix via DNS64 — but real IPv4 traffic through it never got a TCP or UDP
-response, on *any* NAT64 destination tried:
+The `RADIO_DATA_IND_PCO_DATA` / NAT64-destinations-all-fail investigation
+above was real, but it was run on a device that's *always* Wi-Fi + cellular
+dual-connected, and that turned out to matter a lot. Re-investigated after
+the user pointed out their Samsung S25 Ultra, same carrier line, gets
+working modem-offloaded 464XLAT on 5G NR right now — which directly
+contradicted "the carrier blocks NAT64-shaped traffic" as a blanket
+statement.
 
-- Both DNS64-discovered prefixes (the carrier's own, and the RFC 6052
-  well-known `64:ff9b::/96`)
-- An independent, reputable third-party public NAT64 provider
-  (`nat64.net`/kasperd.dk)
+**DNS64 prefix discovery is not carrier-broken, and not wholesale-only.** A
+raw DNS query sent directly to this carrier's resolver (`fd00:976a::9`),
+correctly routed via the cellular interface, reliably returns a real
+synthesized AAAA (`2607:7700:0:2:0:2::/96` embedding the target IPv4) — on
+the plain `fast.t-mobile.com` APN, not just `wholesale`. `clatd`'s repeated
+"No PLAT prefix could be discovered" failures were a **local** problem: this
+device's cellular default route is deliberately lower-priority than Wi-Fi's
+(so Wi-Fi is preferred for general traffic), so *any* destination only
+reachable via cellular — including the carrier's own internal DNS64
+resolvers — silently fell through to Wi-Fi's default route and vanished,
+since Wi-Fi obviously can't reach carrier-internal addresses. Confirmed via
+`resolvectl status`: both `wlan0` and the cellular interface were
+simultaneously marked `Default Route: yes` for DNS purposes, and
+`systemd-resolved` was favoring Wi-Fi's fast public resolver over the
+carrier's for a generic lookup like `ipv4only.arpa`.
 
-All four showed the identical pattern: SYN packets confirmed leaving the
-device (via `tcpdump`), zero replies ever received. ICMP occasionally got a
-reply on some of them; TCP/UDP never did. Meanwhile plain native IPv6 TCP to
-a normal destination worked perfectly on the same connection. This points to
-the carrier's network filtering/blocking NAT64-shaped traffic in general
-(unless it's their own PCO-authorized session, which this device never
-receives — `RADIO_DATA_IND_PCO_DATA`/`RADIO_IND_PCO_DATA` never fires,
-confirmed by a small diagnostic patch to `ofono-binder-plugin`, not included
-here since it led nowhere and was reverted).
+**`clatd`'s own address selection (`clat-v6-addr=shared`) was hit by the
+same bug, with worse consequences.** It does its own route lookup toward
+the (just-discovered) PLAT prefix to decide what address to identify
+itself as to the carrier's translator. With no specific route to that
+prefix, this *also* resolved via Wi-Fi — so `clatd` would start up
+"successfully" (prefix discovered, `tayga` running) while actually
+configuring itself with Wi-Fi's IPv6 address. Every translated packet it
+sent toward the carrier's translator then carried a source address that
+network has never heard of and has no path back to. Confirmed via
+`tcpdump`: SYNs leaving with the wrong (Wi-Fi) source address, predictably
+zero replies.
 
-This looks like a carrier network-side issue rather than anything fixable
-from the device. `clatd` is left configured and ready in case that changes.
+**Fixed both** by adding explicit routes for the carrier's DNS64 resolvers
+(and, once discovered, the NAT64 prefix itself) via the cellular interface
+— see the next section for how this is made to survive reconnects. With
+that in place, `clatd` reliably discovers the real prefix and — *usually* —
+correctly self-identifies with the cellular interface's own address
+(confirmed via the `ip -6 rule` it installs and via `tcpdump` showing
+correctly-sourced SYNs reaching the carrier's translator).
 
-## The `mmsd` `routectld` bug: silently-failed routes, no path via CLAT
+**What's left, and does look like a real, narrower issue:** with the
+address genuinely correct (verified both automatically and by hand), actual
+TCP through the translator still gets zero replies — SYN retransmits
+confirmed leaving with the right source/destination, `clatd`'s own nftables
+return-path counter stays at 0. ICMP to the translator's own address
+works fine, but that only proves the box is alive, not that its stateful
+TCP relay functions for this APN. This narrower question — DNS64 discovery
+works, the translator responds to ICMP, but TCP sessions through it don't
+complete — is *not* explained by anything found so far and is the genuine
+remaining mystery, closer in shape to (but much more specific than) the
+original "carrier blocks it" theory above. Not re-tested yet on `wholesale`
+specifically (where the S25's *modem-offloaded* CLAT works) — worth trying
+if `wholesale` can ever be brought up as this device's data APN (see
+"What's still unresolved" earlier in this doc).
+
+### Making the routing fixes persist (2026-07-12)
+
+The fixes above (routes to the carrier's DNS64 resolvers, and to the NAT64
+prefix once known) were first applied by hand with `ip route add` to
+confirm the diagnosis. Two things had to change to make them actually
+survive reconnects:
+
+**1. The cellular data interface (`ccmni2` here) is NetworkManager-managed,
+and NM periodically reasserts its own idea of that connection's routing
+table** — which silently deletes any route added out-of-band with plain
+`ip route`, not just on reconnect but on other NM-internal events too
+(observed a manually-added route vanish mid-session with no interface event
+at all). Routes have to go through NM itself to stick:
+
+```sh
+sudo nmcli connection modify <uuid> +ipv6.routes "fd00:976a::9/128 ::"
+sudo nmcli connection modify <uuid> +ipv6.routes "fd00:976a::10/128 ::"
+```
+
+(`<uuid>` is the cellular connection's NM UUID, e.g. from `nmcli connection
+show`.) These stick across reconnects and correctly follow the connection
+even when the interface name itself rotates (`ccmni2` → `ccmni3` etc.) —
+NM re-applies them to whatever interface currently backs the connection.
+The MMS bearer isn't NM-managed at all (see the `mmsd`/`routectld` section
+below), so this specific problem doesn't apply there, but it has no
+built-in routing at all, which is the separate problem that section covers.
+
+**2. [`clatd/50-clatd-percif`](clatd/50-clatd-percif) was extended to set
+up everything `clatd` itself needs before starting it**, rather than
+relying on all of it already being in place:
+
+- Creates `/etc/clatd/<iface>.conf` on demand for whatever interface name
+  is currently in use (see above — this alone fixes `clatd` refusing to
+  start at all on a never-before-seen `ccmniN`), including
+  `dns64-servers=<carrier's resolvers>` so discovery goes straight to the
+  carrier instead of through the system resolver's broken Wi-Fi-preferring
+  behavior.
+- Retries the ModemManager bearer lookup (up to 8s) before giving up — an
+  interface's "up" event fires before ofono2mm/ModemManager necessarily
+  agree the bearer is connected yet, especially right after a reconnect.
+- Retries reading the interface's own global address (up to 5s) before
+  adding the DNS64-resolver routes, for the same reason — proceeding with
+  no source address defeats the point.
+- Runs a background watcher for up to 20s after starting `clatd` that
+  checks whether it picked its own address correctly (readable from the
+  `ip -6 rule` it installs) and, if not, adds a corrected route for the
+  actual discovered prefix and restarts it once.
+
+**Known remaining gap:** that last watcher is reliable after a single,
+isolated reconnect, but under *rapid, closely-spaced* reconnect churn
+(e.g. a full `nmcli connection down` + `up` cycle, which fires several
+interface events in quick succession) it can still lose the race and leave
+`clatd` self-identified with Wi-Fi's address instead of cellular's — worth
+revisiting, but see next paragraph for why it wasn't chased further this
+session.
+
+**Why this wasn't pushed further today:** even with the address manually
+confirmed correct, real TCP through the translator still doesn't get a
+response (see the paragraph above this subsection) — so perfecting the
+address-selection race doesn't currently unlock working IPv4-over-cellular
+on its own anyway. The DNS64-discovery fix (which *is* solidly persistent
+now, verified across several real reconnects) was the main practical win
+this session; the address-selection watcher is best-effort on top of that.
+
+### Applying the persistence fixes
+
+```sh
+sudo nmcli connection modify <cellular-connection-uuid> +ipv6.routes "fd00:976a::9/128 ::"
+sudo nmcli connection modify <cellular-connection-uuid> +ipv6.routes "fd00:976a::10/128 ::"
+sudo nmcli connection down <cellular-connection-uuid>
+sudo nmcli connection up <cellular-connection-uuid>
+
+sudo cp clatd/50-clatd-percif /etc/NetworkManager/dispatcher.d/50-clatd-percif
+sudo chmod +x /etc/NetworkManager/dispatcher.d/50-clatd-percif
+```
+
+(If you already have the older version of `50-clatd-percif` installed from
+earlier in this doc, this replaces it — same install location, same
+`chmod -x` requirement on the package's own `50-clatd` script.)
+
+### Verifying it worked
+
+```sh
+# Trigger it manually the way NetworkManager would, without waiting for a
+# real reconnect:
+sudo env DEVICE_IFACE=<cellular-nm-device> /etc/NetworkManager/dispatcher.d/50-clatd-percif <cellular-nm-device> up
+
+# Should show a real synthesized prefix, not a hang or "No PLAT prefix":
+journalctl -u 'clatd@*' --no-pager -n 15
+
+# Should show the CELLULAR interface's own address, not Wi-Fi's:
+ip -6 rule show | grep fwmark
+ip -6 addr show <cellular-iface> | grep global   # compare by eye
+```
+
+Verified 2026-07-12 across three separate real reconnects (oFono context
+toggle, and a full `nmcli connection down`/`up` cycle): `clatd` came up and
+discovered the real prefix every time, including once on a brand new
+`ccmni3` interface name never seen in an earlier session (confirming the
+on-demand conf file creation works, not just the routing fix).
 
 Files: `routectld/routectld.py` and `mmsd/route_controller.py` (package
 `mmsd4ofono`).
@@ -609,10 +759,14 @@ print(s.makefile().readline())
 ```
 
 Verified 2026-07-12: this now correctly returns `{"ok": false}` when the
-MMS bearer is IPv6-only and CLAT is down (both true at the time of
-testing — see "What CLAT could not fix" above), instead of the previous
-silent, unconditional success. **Not yet verified with CLAT actually up**,
-since it went down (unrelated, pre-existing carrier DNS64 flakiness)
-partway through this session — that end-to-end path (real MMS content
-successfully fetched via the `clat` route) still needs a live test next
-time the carrier's NAT64 happens to be working.
+MMS bearer is IPv6-only and CLAT is down, instead of the previous silent,
+unconditional success. **Still not verified end-to-end with CLAT actually
+up and passing real traffic** — at the time of testing CLAT was down for
+what turned out to be a local routing bug (see the "2026-07-12 REFRAME" in
+the `clatd` section above), since fixed and made to persist across
+reconnects. But that same investigation found a further, still-unresolved
+issue: even with `clatd` correctly configured, real TCP through the
+translator gets no response. So this fix is protocol-correct (confirmed)
+and CLAT itself is now reliably reachable (confirmed), but a real MMS
+picture successfully fetched via the `clat` route is blocked on that
+TCP-relay mystery, not on anything in this file any more.

@@ -21,6 +21,45 @@
 # time it runs, and makes sure only that clatd@<iface>.service instance is
 # running - stopping any other clatd@ccmniN.service left over from a
 # previous interface name.
+#
+# ROUTING FIXES (added after discovering these break clatd on this
+# dual-connected, Wi-Fi + cellular device - see README "The oFono core bug"
+# / NAT64 sections for the full investigation):
+#
+# The cellular default route is deliberately lower-priority than Wi-Fi's
+# (so Wi-Fi is preferred for general traffic when both are up), but that
+# means ANY destination that's only reachable via cellular - this carrier's
+# internal DNS64 resolvers, and the NAT64 translator's own synthesized
+# prefix - silently falls through to Wi-Fi's default route instead and
+# just vanishes, since Wi-Fi obviously has no path to carrier-internal
+# addresses. This broke clatd two different ways:
+#   1. DNS64 PLAT-prefix discovery (RFC 7050) would hang or fail entirely,
+#      logged as "No PLAT prefix could be discovered" - not because the
+#      carrier doesn't offer DNS64 (it does, verified directly), but
+#      because the discovery query never reached the right resolver.
+#   2. clatd's own clat-v6-addr=shared address selection does its own route
+#      lookup toward the (just-discovered) PLAT prefix to decide what
+#      address to identify itself as. With no route to that prefix via
+#      cellular yet, this ALSO silently resolved via Wi-Fi, so clatd
+#      configured itself with Wi-Fi's IPv6 address - meaning every
+#      translated packet clatd sent toward the carrier's translator carried
+#      a source address that network has no path back to. clatd would
+#      start "successfully" (tayga up, prefix discovered) but all real
+#      data-plane traffic through it would silently die (confirmed via
+#      tcpdump: SYNs left with the wrong source address, zero replies ever;
+#      same address, correct source, still zero replies to plain ICMP
+#      -> TCP is the one case tested end-to-end so far via this route setup).
+#
+# Fix: before (re)starting clatd, add persistent routes for this carrier's
+# known DNS64 resolvers via the current cellular interface, so discovery
+# works. Then, since the PLAT prefix itself isn't known until clatd
+# discovers it, watch for clatd to come up and check whether its
+# self-selected address (visible in the ip6 rule it installs) actually
+# matches the cellular interface's own address; if it picked Wi-Fi's
+# instead, add a corrected route for the *actual* discovered prefix and
+# restart clatd once so it re-derives the right address. This adapts
+# automatically if the carrier ever changes their NAT64 prefix, rather than
+# hardcoding today's observed value.
 
 # Don't react to our own clat tun interface coming up/down - avoid a
 # restart loop (mirrors the guard in the original clatd dispatcher script).
@@ -31,22 +70,36 @@
 
 which mmcli > /dev/null 2>&1 || exit 0
 which systemctl > /dev/null 2>&1 || exit 0
+which ip > /dev/null 2>&1 || exit 0
 
+# This carrier's (US Mobile / T-Mobile) internal DNS64 resolvers, seen on
+# both the fast.t-mobile.com and wholesale APNs - stable carrier
+# infrastructure, not tied to any particular PDP session.
+DNS64_SERVERS="fd00:976a::9 fd00:976a::10"
+
+# An interface's "up" dispatcher event fires as soon as the kernel netdev
+# comes up - ModemManager/ofono2mm can take a moment longer to catch up and
+# report the corresponding bearer as connected, especially right after a
+# reconnect. Retry rather than giving up on the first empty result.
 CELLULAR_IFACE=""
-
-for modem_path in $(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+'); do
-    modem_idx=${modem_path##*/}
-    for bearer_path in $(mmcli -m "$modem_idx" 2>/dev/null | grep -oE '/Bearer/[0-9]+'); do
-        bearer_idx=${bearer_path##*/}
-        bearer_info=$(mmcli -b "$bearer_idx" 2>/dev/null)
-        if echo "$bearer_info" | grep -q 'connected: *yes'; then
-            iface=$(echo "$bearer_info" | sed -n 's/.*interface: *//p' | head -1)
-            if [ -n "$iface" ]; then
-                CELLULAR_IFACE="$iface"
-                break 2
+retry=0
+while [ $retry -lt 8 ] && [ -z "$CELLULAR_IFACE" ]; do
+    [ $retry -gt 0 ] && sleep 1
+    for modem_path in $(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+'); do
+        modem_idx=${modem_path##*/}
+        for bearer_path in $(mmcli -m "$modem_idx" 2>/dev/null | grep -oE '/Bearer/[0-9]+'); do
+            bearer_idx=${bearer_path##*/}
+            bearer_info=$(mmcli -b "$bearer_idx" 2>/dev/null)
+            if echo "$bearer_info" | grep -q 'connected: *yes'; then
+                iface=$(echo "$bearer_info" | sed -n 's/.*interface: *//p' | head -1)
+                if [ -n "$iface" ]; then
+                    CELLULAR_IFACE="$iface"
+                    break 2
+                fi
             fi
-        fi
+        done
     done
+    retry=$((retry + 1))
 done
 
 # Stop any clatd@ccmniN.service instances that don't match the current
@@ -59,5 +112,82 @@ for unit in $(systemctl list-units --all --plain --no-legend 'clatd@ccmni*.servi
 done
 
 if [ -n "$CELLULAR_IFACE" ]; then
+    # clatd@.service hardcodes "-c /etc/clatd/%i.conf" and refuses to start
+    # at all if that file is missing ("Config file passed on cmdline
+    # doesn't exist"). The interface name isn't a small fixed set - new
+    # ccmniN values keep showing up across reconnects/RAT changes - so
+    # pre-creating a handful of them doesn't scale. (Re)write it every time
+    # instead of relying on any fixed set existing ahead of time or staying
+    # in sync by hand. dns64-servers= points discovery directly at the
+    # carrier's own resolvers instead of the system resolver - the system
+    # resolver (systemd-resolved) prefers Wi-Fi's public resolver over the
+    # carrier's when both are connected, which can't synthesize this
+    # carrier's NAT64 prefix and made discovery fail even with the routes
+    # below in place.
+    mkdir -p /etc/clatd
+    printf 'v4-conncheck-enable=0\ndns64-servers=%s\n' \
+        "$(echo $DNS64_SERVERS | tr ' ' ',')" \
+        > "/etc/clatd/${CELLULAR_IFACE}.conf"
+
+    # The interface itself coming "up" doesn't mean its global address is
+    # configured yet - oFono/NetworkManager can take a moment longer to
+    # push that. Wait briefly rather than proceeding with an empty
+    # SRC_ADDR, since clatd@.service has no Restart= and a bad first
+    # attempt (e.g. DNS64 discovery hanging because the route lacked a
+    # usable source) just stays dead until the next interface event.
+    SRC_ADDR=""
+    i=0
+    while [ $i -lt 5 ]; do
+        SRC_ADDR=$(ip -6 -o addr show dev "$CELLULAR_IFACE" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+        [ -n "$SRC_ADDR" ] && break
+        sleep 1
+        i=$((i + 1))
+    done
+
+    for dns in $DNS64_SERVERS; do
+        ip -6 route replace "${dns}/128" dev "$CELLULAR_IFACE" ${SRC_ADDR:+src "$SRC_ADDR"} 2>/dev/null
+    done
+
     systemctl --no-block restart "clatd@${CELLULAR_IFACE}.service"
+
+    # Background: watch for up to 20s and check/fix clatd's self-selected
+    # address. Detached so this dispatcher invocation can return promptly,
+    # as NetworkManager expects. Keeps re-checking for the whole window
+    # rather than stopping at the first sighting of the rule, since a
+    # closely-following dispatcher invocation (e.g. a "down" then "up" pair
+    # from the same reconnect) can restart clatd again partway through,
+    # which would otherwise race a watcher that already moved on.
+    (
+        i=0
+        fixed_once=0
+        while [ $i -lt 20 ]; do
+            sleep 1
+            i=$((i + 1))
+            systemctl is-active "clatd@${CELLULAR_IFACE}.service" > /dev/null 2>&1 || exit 0
+
+            rule=$(ip -6 rule show 2>/dev/null | grep 'fwmark 0xc1a7')
+            [ -z "$rule" ] && continue
+
+            prefix=$(echo "$rule" | sed -n 's/.*from \([^ ]*\) to.*/\1/p')
+            picked_addr=$(echo "$rule" | sed -n 's/.*to \([^ ]*\) fwmark.*/\1/p')
+            [ -z "$prefix" ] || [ -z "$picked_addr" ] && continue
+
+            real_addr=$(ip -6 -o addr show dev "$CELLULAR_IFACE" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+            [ -z "$real_addr" ] && continue
+
+            if [ "$picked_addr" = "$real_addr" ]; then
+                # Correct - but only stop watching once we've seen this
+                # hold steady past our own most recent fix, in case another
+                # restart is still in flight.
+                [ $fixed_once -eq 0 ] && break
+                sleep 2
+                continue
+            fi
+
+            ip -6 route replace "$prefix" dev "$CELLULAR_IFACE" src "$real_addr" 2>/dev/null
+            systemctl --no-block restart "clatd@${CELLULAR_IFACE}.service"
+            fixed_once=1
+            sleep 2
+        done
+    ) &
 fi
