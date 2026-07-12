@@ -301,6 +301,130 @@ Check on both LTE and 5G NR — LTE should be unaffected (it already worked
 before the patch), and NR should now report real values instead of a
 permanent 1%.
 
+## The oFono core bug: MMS context never gets an IPv6 address on an IPv6-only PDN
+
+File: `src/gprs.c` (oFono core, package `ofono`, **not** `ofono-binder-plugin`
+or `ofono2mm`), function `pri_update_mms_context_settings()`.
+
+This is the real root cause behind the long-known "MMS works on LTE, blocked
+on 5G" behavior (tracked separately in the `mmsd`/`Chatty` setup notes) —
+one level deeper than previously understood. MMS-type contexts are
+invisible to NetworkManager/ModemManager (`ofono2mm`
+only ever builds an MM Bearer for `internet`-type contexts —
+`set_props()` in `mm_bearer.py` filters on `Type == "internet"`), so nothing
+in the usual connection-manager path ever configures the MMS interface.
+oFono core carries its own tiny special-case address-application code just
+for this, using raw `ioctl(SIOCSIFADDR)` calls — but it only ever wires up
+IPv4:
+
+```c
+if (ctx->type == OFONO_GPRS_CONTEXT_TYPE_MMS)
+    pri_set_ipv4_addr(gc->interface, settings->ipv4->ip);
+```
+
+There's no IPv6 equivalent anywhere in the function. On LTE, this carrier's
+`wholesale` MMS APN hands out a real IPv4 address, so this path works and
+MMS succeeds. On 5G NR, the same APN hands out an **IPv6-only** PDN —
+`settings->ipv4->ip` is `NULL`, the IPv4 call is a no-op, and the interface
+is left with nothing but its kernel-autoconfigured link-local IPv6 address.
+`mmsd`'s own `routectld` only ever *reads* whatever address is already on
+the interface to set up destination routes for the MMSC — it never assigns
+one itself, so nothing else in the stack was ever going to save this.
+
+Confirmed via `ofono -d '*'` debug logging that the network **does** grant
+a real global IPv6 address (visible in `binder_data_call_new_1_4()`'s raw
+RIL response and in oFono's own `IPv6.Settings` D-Bus property) — it just
+never reaches the kernel interface. Reproduced repeatedly by toggling
+`context2`'s `Active` property directly over D-Bus: `ip addr show` on the
+MMS interface (name isn't fixed — rotates between activations, e.g.
+`ccmni1`/`ccmni3`) always came back with only a link-local address, never
+the global one oFono reported.
+
+Fix: add a `pri_set_ipv6_addr()` mirroring the existing IPv4 function (using
+an IPv6 `ifreq`/`SIOCSIFADDR` call on an `AF_INET6` socket, which *adds* an
+address rather than replacing the interface's existing one, so the
+kernel's link-local address is left alone), and call it from
+`pri_update_mms_context_settings()` whenever `settings->ipv6->ip` is set.
+Also guards the pre-existing (latent, previously unreachable) NULL-deref of
+`settings->ipv4` when a context is configured `Protocol=ip6`-only, since
+that combination is now a real code path.
+
+### Applying the patch
+
+Source is `FuriLabs/ofono` (branch `forky`) — **not** the generic upstream
+`ofono.git` submodule referenced in `.gitmodules`; the Debian packaging
+(`debian/rules`, `--sourcedirectory=ofono`) builds from the `ofono/`
+subdirectory checked directly into the repo, which carries FuriOS's own
+integration on top of upstream. Matching installed package:
+`ofono` `1.29+git8-11+git20260315165210.1e25a69.forky.production` — tag
+`furios/forky/1.29+git8-11` in that repo, commit `1e25a69`.
+
+This is oFono **core**, the daemon that owns calls/SMS/data all at once —
+a bad build risks all telephony, not just MMS. Back up `/usr/sbin/ofonod`
+first and be ready to roll back both `ofono.service` and
+`ModemManager.service` (the latter runs as `ofono2mm`, and won't come back
+on its own if you only restart `ofono.service`).
+
+```sh
+sudo apt-get install autoconf automake libtool build-essential pkg-config git \
+  libell-dev libglib2.0-dev libdbus-1-dev libudev-dev libbluetooth-dev \
+  libdbus-glib-1-dev libglibutil-dev libwspcodec-dev mobile-broadband-provider-info
+
+git clone --branch forky https://github.com/FuriLabs/ofono.git
+cd ofono/ofono   # note: the buildable tree is the nested "ofono" subdir
+patch -p1 < /path/to/patches/0005-ofono-fix-mms-context-ipv6-only-address.patch
+
+./bootstrap
+./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
+  --libdir=/usr/lib/aarch64-linux-gnu \
+  --disable-static --enable-sailfish-bt --enable-sailfish-provision \
+  --enable-sailfish-pushforwarder --disable-add-remove-context \
+  --disable-isimodem --disable-qmimodem --disable-upower
+make -j$(nproc)
+```
+
+The `--prefix`/`--libdir` flags matter more than usual here: get them wrong
+(e.g. omit `--prefix=/usr`) and `ofonod` silently looks for its plugins
+under `/usr/local/lib/...` instead of the real
+`/usr/lib/aarch64-linux-gnu/ofono/plugins`, starts, but never loads the RIL
+binder plugin — no crash, no error, just a modem that never registers to
+any network. Verify with `strings src/ofonod | grep '^/usr'` before
+deploying; it should show only `/usr/lib/aarch64-linux-gnu/ofono/plugins`,
+never anything under `/usr/local`.
+
+```sh
+sudo systemctl stop ModemManager.service
+sudo systemctl stop ofono.service
+sudo cp /usr/sbin/ofonod /usr/sbin/ofonod.orig-bak.$(date +%Y%m%d-%H%M%S)
+sudo cp src/ofonod /usr/sbin/ofonod
+sudo systemctl start ofono.service
+sudo systemctl start ModemManager.service
+```
+
+### Verifying it worked
+
+```sh
+# Should show "registered" and confirm which RAT (nr/lte):
+dbus-send --system --print-reply --dest=org.ofono /ril_0 \
+  org.ofono.NetworkRegistration.GetProperties
+
+# Find the MMS context's current interface name (rotates between activations):
+dbus-send --system --print-reply --dest=org.ofono /ril_0/context2 \
+  org.ofono.ConnectionContext.GetProperties | grep -A1 Interface
+
+# Should now show a "scope global" inet6 address, not just link-local:
+ip addr show <that interface>
+```
+
+Verified 2026-07-12 on 5G NR: toggling `context2`'s `Active` property
+(deactivate, wait, reactivate) reliably produced a real `scope global`
+IPv6 address on the MMS interface across multiple repeated toggles, where
+before the patch it only ever had the link-local one. Confirmed no
+regression to the primary `internet` context (still gets its address
+normally) or to any other oFono D-Bus interface (SIM/voice/SMS/etc. all
+present and unaffected). Not yet confirmed with a live end-to-end picture
+message on 5G — that's the next real-world check.
+
 ## Setting up `clatd` (464XLAT)
 
 `clatd` (Tore Anderson's implementation) and `tayga` are both packaged in
