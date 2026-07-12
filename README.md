@@ -528,3 +528,91 @@ here since it led nowhere and was reverted).
 
 This looks like a carrier network-side issue rather than anything fixable
 from the device. `clatd` is left configured and ready in case that changes.
+
+## The `mmsd` `routectld` bug: silently-failed routes, no path via CLAT
+
+Files: `routectld/routectld.py` and `mmsd/route_controller.py` (package
+`mmsd4ofono`).
+
+Found while trying to verify the [oFono MMS IPv6 fix](#the-ofono-core-bug-mms-context-never-gets-an-ipv6-address-on-an-ipv6-only-pdn)
+end-to-end: with that fix in place, a real inbound MMS notification now
+arrives and `mmsd` starts fetching the content — but the download still
+timed out, because the MMSC content server the carrier hands back
+(`http://10.190.81.71/mmsc?...`) is an IPv4-only address, and the MMS
+bearer's interface is IPv6-only on 5G NR.
+
+`routectld` is a small root-owned daemon that exists specifically to add
+destination routes for the MMSC's IP(s) via the MMS bearer's interface,
+since MMS traffic needs to go over that dedicated PDN rather than the
+box's normal default route. Its `setup_routes()` had two bugs:
+
+1. It picked `addrs[0]` — whatever address the kernel happened to list
+   first for the interface — as the route's source, with no regard for
+   address family or scope. On an IPv6-only bearer, that's sometimes the
+   auto-configured link-local address (wrong scope to route from) and,
+   for an IPv4 destination, always the wrong family entirely. `pyroute2`
+   either raises on the family mismatch or (depending on version) installs
+   a route that can never actually carry traffic.
+2. Client (`mmsd`) and server (`routectld`) talk over a Unix socket, but
+   the client never read a response — it declared success as soon as its
+   *write* to the socket succeeded, regardless of whether `routectld`
+   actually managed to add a usable route. So route failures were
+   invisible to `mmsd`, which went ahead and tried the HTTP fetch anyway,
+   wasting a ~30s connection timeout instead of failing fast with a clear
+   reason.
+
+Combined effect: when case 1 failed, `mmsd` never found out, tried to
+fetch over a route that didn't really point anywhere useful, and the
+request fell through to the box's ordinary default route (Wi-Fi, if
+connected) — which has no path to a carrier-internal address and just
+times out silently.
+
+Fixed both:
+
+- `setup_routes()` now matches source address family (and skips
+  link-scope IPv6) per destination. When the bearer has no IPv4 address
+  at all for an IPv4 destination — the actual 5G NR MMS case — it routes
+  that destination via the system's `clat` NAT64 interface instead of the
+  raw cellular interface, if `clat` happens to be up. If it isn't
+  (`clat` interface not found), it skips that destination and reports
+  failure rather than installing a broken route.
+- The Unix socket protocol between `route_controller.py` and
+  `routectld.py` is now request/response (newline-delimited JSON) instead
+  of fire-and-forget, so `mmsd` correctly learns whether route setup
+  actually succeeded and can bail out immediately instead of waiting out
+  a doomed HTTP timeout.
+
+### Applying the patch
+
+```sh
+sudo cp /usr/lib/mmsd/routectld/routectld.py /usr/lib/mmsd/routectld/routectld.py.orig-bak
+sudo cp /usr/lib/mmsd/mmsd/route_controller.py /usr/lib/mmsd/mmsd/route_controller.py.orig-bak
+sudo patch -p1 -d /usr/lib/mmsd < /path/to/patches/0006-mmsd-fix-routectld-family-mismatch-and-silent-failure.patch
+sudo systemctl restart routectld.service
+# mmsd runs as user furios, session bus:
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+systemctl --user restart mmsd.service
+```
+
+### Verifying it worked
+
+```sh
+# Direct protocol test - talks to routectld exactly like mmsd does:
+python3 -c "
+import socket, json
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect('/run/mmsroutectl.sock')
+s.sendall((json.dumps({'action':'setup','ips':['10.190.81.71']}) + '\n').encode())
+print(s.makefile().readline())
+"
+```
+
+Verified 2026-07-12: this now correctly returns `{"ok": false}` when the
+MMS bearer is IPv6-only and CLAT is down (both true at the time of
+testing — see "What CLAT could not fix" above), instead of the previous
+silent, unconditional success. **Not yet verified with CLAT actually up**,
+since it went down (unrelated, pre-existing carrier DNS64 flakiness)
+partway through this session — that end-to-end path (real MMS content
+successfully fetched via the `clat` route) still needs a live test next
+time the carrier's NAT64 happens to be working.

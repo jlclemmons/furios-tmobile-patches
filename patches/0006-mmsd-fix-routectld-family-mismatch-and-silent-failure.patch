@@ -1,0 +1,121 @@
+--- a/routectld/routectld.py	2026-07-12 12:43:25.768502279 -0400
++++ b/routectld/routectld.py	2026-07-12 12:40:23.437138627 -0400
+@@ -53,21 +53,54 @@
+         mmsd_print(f"Setting up route for interface: {interface} with ips: {ips}", self.verbose)
+         try:
+             idx = self.ipr.link_lookup(ifname=interface)[0]
+-
+             addrs = self.ipr.get_addr(index=idx)
+-            if not addrs:
+-                return False
+-            src_addr = [x.get_attr('IFA_ADDRESS') for x in addrs][0]
+ 
++            # Picking addrs[0] unconditionally (the old behaviour) breaks as
++            # soon as the bearer is IPv6-only (e.g. this carrier's 5G NR MMS
++            # PDN): it can hand back the auto-configured link-local address,
++            # or an IPv6 source paired with an IPv4 destination - either way
++            # pyroute2 either raises or silently installs a route that can
++            # never carry traffic, and the caller falls through to whatever
++            # the box's normal default route is (Wi-Fi, if any), which has
++            # no path to a carrier-internal address and just times out.
++            # Match source family/scope to each destination instead.
++            def global_src(want_ipv6):
++                for a in addrs:
++                    is_ipv6 = a['family'] == 10
++                    if is_ipv6 != want_ipv6:
++                        continue
++                    if is_ipv6 and a['scope'] == 253:  # RT_SCOPE_LINK
++                        continue
++                    return a.get_attr('IFA_ADDRESS')
++                return None
++
++            clat_idx = self.ipr.link_lookup(ifname='clat')
++            clat_idx = clat_idx[0] if clat_idx else None
++
++            ok = False
+             for ip in ips:
+-                mmsd_print(f"Adding route for {ip} via {interface}", self.verbose)
+-                self.ipr.route('add', dst=ip, oif=idx, src=src_addr)
+-                self.active_routes.append({
+-                    'dst': ip,
+-                    'oif': idx,
+-                    'src': src_addr
+-                })
+-            return True
++                is_ipv6 = ':' in ip
++                src_addr = global_src(is_ipv6)
++
++                if src_addr is not None:
++                    mmsd_print(f"Adding route for {ip} via {interface}", self.verbose)
++                    self.ipr.route('add', dst=ip, oif=idx, src=src_addr)
++                    self.active_routes.append({'dst': ip, 'oif': idx, 'src': src_addr})
++                    ok = True
++                elif not is_ipv6 and clat_idx is not None:
++                    # No IPv4 on this bearer, but the box's CLAT/NAT64
++                    # translator is up - route the IPv4 destination through
++                    # it rather than the raw (IPv6-only) cellular interface.
++                    mmsd_print(f"Adding route for {ip} via clat (bearer is IPv6-only)", self.verbose)
++                    self.ipr.route('add', dst=ip, oif=clat_idx)
++                    self.active_routes.append({'dst': ip, 'oif': clat_idx})
++                    ok = True
++                else:
++                    mmsd_print(f"No usable route to {ip}: bearer {interface} has no "
++                               f"{'IPv6' if is_ipv6 else 'IPv4'} address"
++                               + ("" if is_ipv6 else " and CLAT is not up"), self.verbose)
++
++            return ok
+         except Exception as e:
+             mmsd_print(f"Failed to setup routes: {e}", self.verbose)
+             self.cleanup_routes()
+@@ -85,14 +118,16 @@
+ 
+     async def handle_client(self, reader, writer):
+         try:
+-            data = await reader.read()
++            data = await reader.readline()
+             request = json.loads(data.decode())
+ 
+             if request['action'] == 'setup':
+-                await self.setup_routes(
++                ok = await self.setup_routes(
+                     self._get_mms_interface(),
+                     request['ips']
+                 )
++                writer.write((json.dumps({'ok': ok}) + "\n").encode())
++                await writer.drain()
+             elif request['action'] == 'cleanup':
+                 self.cleanup_routes()
+ 
+--- a/mmsd/route_controller.py	2026-07-12 12:43:25.420503426 -0400
++++ b/mmsd/route_controller.py	2026-07-12 12:40:29.929114598 -0400
+@@ -8,22 +8,25 @@
+ 
+ async def setup_mms_routes(ips: List[str]) -> bool:
+     try:
+-        _, writer = await asyncio.open_unix_connection(_ROUTE_DAEMON_PATH)
++        reader, writer = await asyncio.open_unix_connection(_ROUTE_DAEMON_PATH)
+         request = {
+             'action': 'setup',
+             'ips': ips
+         }
+ 
+-        writer.write(json.dumps(request).encode())
++        writer.write((json.dumps(request) + "\n").encode())
+         await writer.drain()
+ 
++        response = await asyncio.wait_for(reader.readline(), timeout=5.0)
++
+         writer.close()
+         await writer.wait_closed()
+ 
+-        # Let the daemon catch up and apply the routes
+-        await asyncio.sleep(1)
++        if not response:
++            mmsd_print("Route daemon closed the connection without a response", True)
++            return False
+ 
+-        return True
++        return bool(json.loads(response.decode()).get('ok'))
+ 
+     except Exception as e:
+         mmsd_print(f"Failed to setup MMS routes: {e}", True)
