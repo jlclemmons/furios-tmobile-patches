@@ -1175,9 +1175,42 @@ limitation specific to this 5G NR MMS PDN context - possibly this carrier
 only serves MMS over LTE, not NR, which would also explain the original
 report that MMS worked for someone else "using the default T-Mobile APN
 settings" (no indication they were on 5G NR specifically at the time).
-Untested next step: force `TechnologyPreference=lte` and retry a send on
-that RAT specifically before concluding it's unfixable from the client
-side.
+**Tested and ruled out**: swapped the MMS context's APN through three
+different values - the T-Mobile-default `mobilenet`, US Mobile's own
+provided `wholesale`, and the phone's shipped provider database's
+dedicated (SIM-matched, MCC 310/MNC 260) US Mobile entry `pwg` - all three
+via live `org.ofono.ConnectionContext.SetProperty` (deactivate, change
+`AccessPointName`/`MessageCenter`, reactivate). Identical 100% timeout
+result across every one, ruling out APN misconfiguration.
+
+**Also tested and inconclusive**: forced `TechnologyPreference=lte` via
+`org.ofono.RadioSettings.SetProperty`, followed by a full radio power
+cycle (`org.ofono.Modem.SetProperty("Online", false)` then `true`) to
+force re-registration. `NetworkRegistration.Technology` still reported
+`nr` afterward, both times. That suggests this network runs 5G NSA
+(Non-Standalone) - NR rides as a secondary carrier over an LTE anchor,
+and PDN/bearer establishment happens over LTE's control plane regardless
+of which RAT label gets reported - so there may not be a genuinely
+separate "5G NR MMS PDN" to blame in the first place, undercutting the
+RAT-specific theory. Reverted back to `nr` afterward (forcing `lte`
+achieved nothing and there's no reason to leave general data on a
+degraded preference).
+
+Also worth knowing: `mmsd` itself hardcodes a `Type == "mms"` filter when
+looking for `MessageCenter`/APN settings (`ofono_mms_modemmanager.py`) -
+it will never read those from a combined `internet`-type context no
+matter how the carrier's own database tags it. So even though the
+phone's database describes `pwg` as "combined MMS / Cellular Data APN"
+with `usage=internet`, collapsing to a genuinely single oFono context
+isn't possible without patching `mmsd` too - a second `Type: mms` context
+object is unavoidable given the current client software, independent of
+what the network side actually supports.
+
+With APN and RAT both ruled out, the MMSC's total, uniform unreachability
+looks like it needs either carrier support engagement (ask US Mobile
+directly why this SIM/device can't reach it) or a side-by-side packet
+capture against a device that's confirmed working, neither of which is
+resolvable through further client-side configuration changes alone.
 
 One environment-specific gotcha hit while testing over a WireGuard tunnel
 back to a home server for remote access: if the tunnel is configured as a
