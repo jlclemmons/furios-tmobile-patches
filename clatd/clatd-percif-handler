@@ -247,13 +247,31 @@ def ensure_mms_outbound_route(iface, src_addr):
     bearer. Reusing MMS_ROUTE_TABLE (rather than a third table) is safe:
     it's already dedicated to this bearer and only ever consulted for
     packets actually sourced from src_addr, via the rule added below.
+
+    src_addr changes across interface renames (a new global address gets
+    assigned each time), so the "already exists" check below also has to
+    clean up any *other* outbound rule left over from a previous address -
+    otherwise they just accumulate forever, one per rename, all still
+    technically valid but pointless. Only ever touches rules of the exact
+    "from <addr> lookup <table>" outbound shape - clatd's own "from
+    <PLAT-prefix> to <addr> lookup <table>" return-path rule has a
+    different shape (it matches on "to", this doesn't) and is left alone.
     """
     run_ip("-6", "route", "replace", "default", "dev", iface, "table", str(MMS_ROUTE_TABLE))
+    outbound_rule_re = re.compile(r"^\d+:\s*from (\S+) lookup " + str(MMS_ROUTE_TABLE) + r"\s*$")
     existing = subprocess.run(
         ["ip", "-6", "rule", "show"], capture_output=True, text=True
     ).stdout
-    wanted = f"from {src_addr} lookup {MMS_ROUTE_TABLE}"
-    if not any(wanted in line for line in existing.splitlines()):
+    has_current = False
+    for line in existing.splitlines():
+        m = outbound_rule_re.match(line.strip())
+        if not m:
+            continue
+        if m.group(1) == src_addr:
+            has_current = True
+        else:
+            run_ip("-6", "rule", "del", "from", m.group(1), "lookup", str(MMS_ROUTE_TABLE))
+    if not has_current:
         run_ip("-6", "rule", "add", "from", src_addr, "lookup", str(MMS_ROUTE_TABLE))
 
 
