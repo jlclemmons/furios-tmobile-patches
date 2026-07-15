@@ -8,14 +8,10 @@
 -            clat_idx = clat_idx[0] if clat_idx else None
 +            # Prefer the MMS-dedicated CLAT instance (clat-mms) set up by
 +            # clatd-percif-handler for this carrier's IPv6-only MMS PDN - it's
-+            # routed specifically to the carrier-private address space the
-+            # MMSC lives in, unlike the general 'clat' instance (general
-+            # internet NAT64), which has no path there at all. Falling back
-+            # to plain 'clat' unconditionally (the previous behaviour, from
-+            # before the per-bearer clatd split existed) silently misrouted
-+            # every MMS send through the wrong translator - confirmed live
-+            # 2026-07-15, every MMSC backend address timing out uniformly
-+            # despite clat-mms itself being correctly configured and up.
++            # routed specifically to the carrier-private address space the MMSC
++            # lives in, unlike the general 'clat' instance (general internet NAT64),
++            # which has no path there. Fall back to 'clat' for setups without the
++            # per-bearer clatd split.
 +            clat_idx = self.ipr.link_lookup(ifname='clat-mms')
 +            if not clat_idx:
 +                clat_idx = self.ipr.link_lookup(ifname='clat')
