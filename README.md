@@ -37,6 +37,24 @@ while poking around the same modem stack.
   see "The oFono core bug" below. A related bug in `mmsd`'s own route
   helper (picking a route source address with no regard for IP family) was
   found and fixed while verifying that end-to-end.
+- Even with all of the above fixed, MMS *still* silently failed - `mmsd`
+  reported every send as "sent" while it never actually left the device.
+  Root cause: this whole setup only ever ran **one** `clatd` (NAT64
+  translator) instance system-wide, discovered via ModemManager and scoped
+  to the main data APN. The MMS APN is a second, independent IPv6-only
+  bearer that ModemManager can't see at all (it's oFono-native), so it had
+  no translator of its own - any IPv4 attempt on it, including reaching the
+  carrier's own private MMSC address space, silently fell through to the
+  main bearer's translator instead, which has no path to that
+  carrier-private space. Fixed by extending the `clatd` dispatcher to
+  manage a second, independent instance for the MMS bearer specifically -
+  see "MMS routing: the missing per-bearer clatd instance" below. Final
+  live confirmation is blocked on a separate, newly-found issue: oFono's
+  own bookkeeping can drift from actual kernel interface state (context
+  reported `Active` on an interface the kernel shows down, no address) -
+  survives both an airplane-mode toggle and a full reboot, so it's a
+  deeper RIL-layer problem, not a config issue. Everything on this
+  project's side of that boundary is done and proven correct in isolation.
 
 ## The `ofono2mm` bug
 
@@ -838,3 +856,189 @@ translator gets no response. So this fix is protocol-correct (confirmed)
 and CLAT itself is now reliably reachable (confirmed), but a real MMS
 picture successfully fetched via the `clat` route is blocked on that
 TCP-relay mystery, not on anything in this file any more.
+
+## MMS routing: the missing per-bearer clatd instance
+
+Resuming 2026-07-15. With everything above fixed, a real test MMS (text
+and picture, both) still silently failed: `mmsd` reported `Status: sent`
+for both, but neither ever arrived. Turned out `mmsd` sets that status the
+moment a message is queued, before any network attempt at all - not a
+delivery confirmation. The real picture, from `mmsd`'s own verbose log:
+
+```
+send_message: Sending message to: http://10.201.253.5/mms/wapenc using proxy: None
+send_message: Error sending message: Connection timeout to host http://10.201.253.5/mms/wapenc. Retrying...
+send_message: Sending message to: http://10.201.253.4/mms/wapenc using proxy: None
+send_message: Error sending message: Connection timeout to host http://10.201.253.4/mms/wapenc. Retrying...
+```
+
+...cycling through 10+ different backend addresses over several minutes,
+every single one timing out. All of them were `10.x` - the carrier's own
+private MMSC infrastructure, not the public internet.
+
+### First, ruled out: APN configuration
+
+Compared the live oFono contexts against the phone's own vendor-shipped
+carrier database (`/usr/share/mobile-broadband-provider-info/serviceproviders.xml`,
+matched against this SIM's real network ID, MCC 310 / MNC 260) and they
+matched exactly, value for value - data APN `fast.t-mobile.com`, MMS APN
+`mobilenet` with MMSC `http://mms.msg.eng.t-mobile.com/mms/wapenc`, no
+proxy. Not an APN misconfiguration.
+
+### Root cause: one clatd instance, scoped to the wrong bearer
+
+```sh
+# General public internet, same clat path, works fine:
+curl -o /dev/null http://example.com   # succeeds instantly
+
+# The MMSC's own private address space does not:
+curl -o /dev/null http://10.200.186.5/  # hangs until timeout - SYN sent, no reply at all
+```
+
+That split is the key clue: NAT64 itself works, so this isn't a repeat of
+the TCP-relay mystery two sections up. `ip route show` explained it - there
+is exactly **one** clatd instance system-wide:
+
+```
+default dev clat scope link metric 2048 mtu 1260 advmss 1220
+```
+
+...and `ps aux` showed it bound specifically to the main data bearer:
+`/usr/sbin/clatd -c /etc/clatd.conf -c /etc/clatd/ccmni1.conf plat-dev=ccmni1`.
+The MMS APN is a second, completely independent bearer (a different oFono
+`ConnectionManager` context, `Type: mms`) that only ever has an IPv6
+address - any IPv4 destination on it, including the MMSC, falls through to
+whatever the system default route is, which is the main bearer's
+translator. A translator scoped to the public-internet-facing bearer has
+no reason to have any path to the *other* bearer's private carrier
+infrastructure - and confirmed live, it doesn't.
+
+`clatd-percif-handler`'s discovery is ModemManager-based
+(`mmcli -m <idx>` → connected bearer → interface), and the MMS context
+**never shows up there at all** - it's purely oFono-native, invisible to
+ModemManager entirely. So there was never any mechanism that could have
+started a second instance for it, automatic or otherwise.
+
+### Getting two clatd instances to coexist
+
+Manually starting a second instance (`clatd@ccmni2.service`, the MMS
+bearer's interface at the time) surfaced every place clatd assumes it's
+the only instance on the system, one collision at a time:
+
+1. **TUN device name.** Both instances default to the same `clat` device.
+   Second one to start: `Unable to attach tun device clat, aborting:
+   Device or resource busy`. Needs its own `clat-dev=`.
+2. **`clat-v6-addr=shared` auto-selection.** With two active cellular-ish
+   interfaces present, clatd's own route-based address selection can't
+   tell them apart and picked the *other* instance's address instead of
+   its own - which then collided with a route that instance already owned.
+   Needs an explicit `clat-v6-addr=` instead of relying on auto-detection.
+3. **The IPv4 default route.** clatd's own default is to install itself as
+   the system's `0.0.0.0/0` route (`v4-defaultroute-enable=1`) - fine for
+   a single instance, but the second one competing for the same default
+   route (same metric) is both wrong (general internet should stay on the
+   main bearer) and fails outright (`RTNETLINK answers: File exists`).
+   Set `v4-defaultroute-enable=0` on the second instance, and route only
+   the carrier's private space (`10.0.0.0/8` - the MMSC round-robins
+   across many addresses within it, no reason to expect that's exhaustive
+   or stable) at it directly instead of trying to become *the* default.
+4. **`route-table`.** Both instances default to the same table (`0xc1a7`),
+   which collides at the `ip -6 rule add` step clatd does internally
+   (hardcoded `prio 0`, not configurable - the route-table override is the
+   only available way to keep the two rules from colliding). Needs a
+   decimal value in the config file, not the `0x...` form the built-in
+   default is documented in (`route-table=0xc1a8` → `- integer expected`;
+   use `49576`).
+
+With all four given unique values, the second instance starts cleanly and
+stays up - confirmed live, repeatedly, including a full successful
+bootstrap (`tayga` up, correct NAT64 prefix, correct proxy-ND address, no
+collisions) with proper routing scoped to just the carrier-private range.
+
+### Extending the dispatcher for a second interface
+
+`clatd-percif-handler` (see "Making the routing fixes persist" above) now
+manages both bearers:
+
+- MMS-context discovery goes directly against oFono
+  (`org.ofono.ConnectionManager.GetContexts`, looking for `Type: mms` with
+  `Active: true`), independent of the ModemManager-based lookup used for
+  the main bearer, since ModemManager never sees this context at all.
+- The stale-instance cleanup loop now preserves *both* the cellular and
+  MMS interfaces, instead of stopping anything that isn't the single
+  tracked cellular one.
+- The MMS block is placed *before* the existing cellular block in the
+  script, deliberately - the cellular block's own address-correction
+  watcher can `exit 0` the whole script early, which would otherwise skip
+  the MMS section entirely whenever that fires first.
+- An idempotency check (`systemctl is-active` before doing anything) skips
+  re-running setup entirely when the MMS instance is already up and
+  healthy - without it, a poll landing mid-send would restart a
+  perfectly good instance every cycle, and MMS retry storms have been
+  observed to run for minutes.
+
+A second problem: even with the handler able to manage the MMS bearer,
+*nothing ever triggered it*. Confirmed live - sending a real MMS brought
+the bearer up, but the NetworkManager dispatcher never fired at all, for
+the same reason discovery needed a different path: NetworkManager doesn't
+manage this bearer, so it never sees the interface change state. Added
+`clatd-percif-mms-poll.timer` (5s interval) + `.service`, invoking the
+same handler with a `--mms-only` flag that skips the cellular block
+entirely (that block unconditionally rewrites config and restarts clatd
+on every invocation - fine for the dispatcher's real, comparatively rare
+up/down events, but would mean tearing down a perfectly healthy cellular
+instance every few seconds if a poll timer ever reached it).
+
+### Applying the patch
+
+```sh
+sudo install -m 755 clatd/50-clatd-percif /usr/lib/NetworkManager/dispatcher.d/50-clatd-percif
+sudo install -m 755 clatd/clatd-percif-handler /usr/libexec/clatd-percif-handler
+sudo install -m 644 clatd/clatd-percif-mms-poll.service /usr/lib/systemd/system/clatd-percif-mms-poll.service
+sudo install -m 644 clatd/clatd-percif-mms-poll.timer /usr/lib/systemd/system/clatd-percif-mms-poll.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now clatd-percif-mms-poll.timer
+```
+
+### Verifying it worked
+
+```sh
+# Force a poll cycle without waiting for the timer:
+sudo /usr/libexec/clatd-percif-handler --mms-only
+
+# Should show a second, independent instance (distinct clat-mms device,
+# distinct table) once the MMS bearer is active:
+systemctl status clatd@<mms-iface>.service
+ip -6 rule show   # should show two rules, different "table" values
+ip route show table main | grep 10.0.0.0/8   # via clat-mms specifically
+```
+
+Verified 2026-07-15: the second instance boots cleanly and correctly
+multiple times, with proper isolated routing, whenever the underlying
+bearer itself is in a healthy state.
+
+**Not yet verified end-to-end with a real MMS actually arriving.** Every
+attempt so far has landed in a window with a separate, newly-found
+problem: oFono reported the MMS context `Active: true` on a named
+interface (`ccmni1` at the time) while the kernel showed that same
+interface down, no address at all -
+
+```sh
+ip -6 -o addr show dev ccmni1 scope global   # empty
+ip -brief addr show ccmni1                   # DOWN
+```
+
+- meaning oFono's own bookkeeping had drifted from actual kernel reality.
+`clatd-percif-handler` correctly refused to configure `clatd` with no real
+source address to bind to (rather than silently misconfiguring it), so
+this isn't a bug in this fix - the underlying bearer genuinely wasn't
+usable no matter how it was routed. Also observed around the same time:
+`ofonod` continuously logging `Error 44 setting pref mode`, roughly every
+2 seconds, for hours - present since before this investigation started,
+survived both an airplane-mode toggle and a full reboot. Given it survives
+a full reboot, this isn't stuck daemon state; it's either a persistent
+setting being rejected on every attempt or a modem-firmware-level state a
+plain AP reboot doesn't reset. Worth its own dedicated investigation -
+likely needs `ofono2mm`/RIL-level debugging to find what "pref mode" is
+being set and why the modem rejects it, possibly starting with whether a
+full modem power-cycle (not just an AP reboot) clears it.

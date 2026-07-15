@@ -23,6 +23,18 @@
 # stopping any other clatd@ccmniN.service left over from a previous
 # interface name.
 #
+# The handler also manages a *second*, independent clatd instance for the
+# MMS APN context (see "MMS routing" in clatd-percif-handler): that
+# interface only has an IPv6 address and is invisible to ModemManager
+# entirely (it's an oFono-native MMS context, not something ModemManager
+# exposes as a bearer), so without its own translator every IPv4 attempt on
+# it - including reaching the carrier's own internal MMSC - falls through
+# to the general cellular clatd instance instead, which has no route to
+# that carrier-private address space. Confirmed live 2026-07-15: MMS sends
+# reported "sent" by mmsd but silently never left the device, hanging
+# forever against the MMSC's private 10.x addresses specifically, while
+# general internet through the same general clatd instance worked fine.
+#
 # ROUTING FIXES: the handler script also carries fixes for DNS64 discovery
 # and clatd's own address selection both silently resolving via Wi-Fi
 # instead of cellular on this permanently dual-connected device - see the
@@ -41,9 +53,13 @@
 # /usr/libexec/clatd-percif-handler and is launched detached (`&`) below;
 # this script only does cheap synchronous checks before handing off.
 
-# Don't react to our own clat tun interface coming up/down - avoid a
+# Don't react to our own clat tun interface(s) coming up/down - avoid a
 # restart loop (mirrors the guard in the original clatd dispatcher script).
-[ "$1" = "clat" ] && exit 0
+# clat-mms is the MMS-context instance's own device - see
+# clatd-percif-handler.
+case "$1" in
+    clat|clat-mms) exit 0 ;;
+esac
 
 # Only interface up/down events matter here.
 [ "$2" != "up" ] && [ "$2" != "down" ] && exit 0
