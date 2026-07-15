@@ -98,6 +98,19 @@ def ipv6_global_addr(iface):
     return None
 
 
+def ipv4_global_addr(iface):
+    result = subprocess.run(
+        ["ip", "-4", "-o", "addr", "show", "dev", iface, "scope", "global"],
+        capture_output=True,
+        text=True,
+    )
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 4:
+            return fields[3].split("/")[0]
+    return None
+
+
 def wait_for_addr(iface, attempts=5, delay=1):
     """The interface itself coming "up" doesn't mean its global address is
     configured yet - oFono can take a moment longer to push that. Retry
@@ -297,8 +310,22 @@ def manage_mms(systemd, mms_iface, dns64_servers):
     path's self-selected-address watcher - that watcher exists
     specifically to catch and correct exactly the auto-detection mistake
     an explicit address sidesteps.
+
+    None of this is needed at all if the MMS bearer already has a native
+    IPv4 address - a carrier where the MMS PDN is dual-stack or IPv4-only
+    doesn't have the problem this whole file exists to work around, and
+    mmsd's own HTTP client can just use that address directly. Skip
+    entirely (and tear down any leftover instance, e.g. from a bearer
+    that used to be IPv6-only) rather than run an unnecessary translator.
     """
     unit = f"clatd@{mms_iface}.service"
+
+    if ipv4_global_addr(mms_iface):
+        if systemd.is_active(unit):
+            systemd.stop(unit)
+        run_ip("route", "del", MMS_PRIVATE_RANGE, "dev", MMS_CLAT_DEV)
+        return
+
     if systemd.is_active(unit):
         # Already up and healthy - nothing to do but keep the
         # carrier-private route and outbound policy route/rule in place.
