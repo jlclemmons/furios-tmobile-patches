@@ -1160,7 +1160,7 @@ split. Applied the same way as patch 0006 (`routectld.py` is plain
 Python, no rebuild needed, just restart `routectld.service` and `mmsd`'s
 user service after).
 
-### Current status: local routing confirmed correct, MMSC still unreachable
+### Dead end investigated first: local routing confirmed correct, MMSC still unreachable via CLAT
 
 With every fix above applied, a real send now gets all the way to an
 actual HTTP POST attempt against the MMSC (`mmsd`'s own log shows
@@ -1223,3 +1223,109 @@ at the time, this silently black-holes MMS sends (and looks identical to
 every other symptom in this section) as well as general internet access
 system-wide. Disconnect the VPN before testing MMS, or add a routing
 exception for `clat-mms`-sourced traffic if the tunnel needs to stay up.
+
+### Actual resolution: `mmsd` never asked for an IPv6 address in the first place
+
+Everything above turned out to be chasing the wrong layer. Separately from
+this repo's own routing work, general (non-MMS) IPv4 traffic through this
+carrier's network was confirmed to have the exact same symptom - packets
+leave correctly via `clat`, zero response ever comes back from the PLAT
+gateway (`nft`'s own return-path rule counter stuck at `packets 0 bytes 0`
+no matter how many outbound packets it sent). But hostname-resolved
+traffic worked perfectly the whole time, over plain DNS64 + native IPv6,
+never touching CLAT at all - confirmed live (`ping walmart.com` resolving
+to a synthesized `2607:7700::` address and getting real replies). So the
+carrier's actual, current fault is narrower than "IPv4 is broken": it is
+specifically the local CLAT/TAYGA translation path (i.e. anything using a
+raw IPv4 socket to a literal address) that gets no response - DNS64 to
+native IPv6 works fine, including, it turns out, to the MMSC itself.
+
+`mmsd`'s own resolver just never gave it the chance to use that working
+path. `mmsd/utils.py`'s `resolve_host()` hardcoded
+`family=socket.AF_INET` - it will never return an AAAA record, synthesized
+or otherwise, no matter what the resolver could offer. Every MMS send was
+therefore forced through the one local path that happens to be broken on
+this carrier right now, regardless of the fact that the exact same
+hostname-based DNS64 route that works for everything else would have
+reached the same MMSC just fine.
+
+Two fixes, both to `mmsd` itself (not this repo's own code):
+
+1. **`patches/0008-mmsd-resolve-host-prefer-ipv6-dns64.patch`** -
+   `resolve_host()` now resolves with `AF_UNSPEC` and explicitly sorts
+   IPv6 results first (`getaddrinfo`'s own ordering isn't reliable enough
+   to depend on, and the original code built its return list from an
+   unordered `set()` besides). Falls back to IPv4 only if the resolver
+   genuinely offers nothing else - so the CLAT path (see "Getting two
+   clatd instances to coexist" above) still matters as a fallback for
+   whatever this carrier's future IPv6/DNS64 availability turns out to be,
+   it just isn't the only option any more.
+2. **`patches/0009-mmsd-bracket-ipv6-literals-in-mmsc-url.patch`** - once
+   `resolve_host()` could actually return an IPv6 literal, a second,
+   independent bug surfaced: the code builds the connect URL by dropping
+   the resolved address straight into the URL's `netloc` unbracketed
+   (`http://2607:7700:0:2:0:2:abe:5147/mms/wapenc`). Per RFC 3986 3.2.2,
+   an IPv6 literal in a URL host component must be wrapped in `[...]` -
+   without it, the HTTP client can't parse the URL at all (misreads the
+   address's own colons as a port separator) and fails before ever
+   attempting a connection. Fixed the same bracketing gap in the (currently
+   unused, since this carrier's MMSC config has no
+   `MessageProxy`) proxy-address construction too, since it's the exact
+   same bug waiting to happen the moment a proxy is configured.
+
+**Verified end-to-end, live, 2026-07-15**: with both fixes applied, a real
+send resolved the MMSC to a synthesized IPv6 address, connected over
+native IPv6 (no CLAT involved at all), got a genuine HTTP 200 back from
+the MMSC, and the picture/text was confirmed received on the recipient's
+phone. First real, confirmed end-to-end delivery this entire investigation.
+
+This success happened with the MMS-specific `clat-mms`/poll-timer
+machinery fully disabled (see "Is dual-clatd itself a source of
+instability?" below) - meaning the fix that actually mattered was never in
+this repo's own per-bearer clatd work at all. That work is still real and
+still fixes a genuine problem (any future case where DNS64/IPv6
+resolution isn't available and `resolve_host()` falls back to IPv4), just
+not the one that was actually blocking MMS today.
+
+### Is dual-clatd itself a source of instability?
+
+Raised after a long day of interface renames, restart flapping, and a
+carrier-side NAT64 outage all overlapping - reasonable to suspect the
+second clatd instance was adding to the chaos. Investigated and only
+partially true:
+
+- **One confirmed, real bug**: `clatd-percif-mms-poll.timer` runs the
+  handler in `--mms-only` mode, which deliberately skips discovering the
+  cellular interface (to keep the 5s poll cheap) - but the stale-instance
+  cleanup loop ran regardless and stopped *any* unit that was not the MMS
+  one, including a cellular instance a real dispatcher event had started
+  moments earlier. Confirmed live: cellular clatd instances were being
+  killed within 2-6 seconds of every start, for hours, silently masked
+  because Wi-Fi was covering the missing default route. Fixed by skipping
+  the cleanup loop entirely in `--mms-only` mode (it has no basis to judge
+  non-MMS units anyway, since it never checked them).
+- **Not the cause of the rest**: the interface-renaming churn predates
+  this session's MMS work entirely (documented well before any dual-clatd
+  code existed), and the carrier-side NAT64/PLAT unreachability is a
+  network-side fault independent of how many local clatd instances exist.
+
+As a live experiment, the MMS clatd instance and its poll timer were
+disabled entirely for a period today, and the rest of the system reported
+as more stable during that window - but that overlapped with the same
+window the carrier-side issue was investigated, so causation isn't
+confirmed. Currently left **enabled as a fallback** (the actual MMS fix
+above doesn't strictly need it while DNS64 keeps working, but
+`resolve_host()` does fall back to it if DNS64 or IPv6 ever aren't
+available) - further isolated testing still to be done to determine
+whether it was genuinely contributing to instability beyond the one
+confirmed bug above, now that that bug itself is fixed.
+
+### Applying the `mmsd` patches
+
+```sh
+sudo patch -p1 -d /usr/lib/mmsd < patches/0008-mmsd-resolve-host-prefer-ipv6-dns64.patch
+sudo patch -p1 -d /usr/lib/mmsd < patches/0009-mmsd-bracket-ipv6-literals-in-mmsc-url.patch
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+systemctl --user restart mmsd
+```

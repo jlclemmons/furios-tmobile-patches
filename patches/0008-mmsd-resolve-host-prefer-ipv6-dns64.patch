@@ -1,0 +1,24 @@
+--- a/mmsd/utils.py	2026-07-15 17:58:43.005574116 -0400
++++ b/mmsd/utils.py	2026-07-15 17:58:23.096571757 -0400
+@@ -10,9 +10,19 @@
+ async def resolve_host(hostname: str, verbose) -> List[str]:
+     try:
+         addrinfo = await asyncio.get_event_loop().getaddrinfo(
+-            hostname, None, family=socket.AF_INET
++            hostname, None, family=socket.AF_UNSPEC
+         )
+-        return list(set(addr[4][0] for addr in addrinfo))
++        # AF_INET-only (and building the connect URL from an unordered set)
++        # meant this could never return a DNS64-synthesized AAAA record, so
++        # every MMS send needed local CLAT translation just to reach an
++        # MMSC hostname - even though hostname-resolved traffic elsewhere on
++        # this device already gets a working IPv6 path via DNS64 without
++        # CLAT at all. Prefer IPv6 (native or synthesized) when the
++        # resolver offers it; only fall back to IPv4 if it does not.
++        addrs = list(dict.fromkeys(addr[4][0] for addr in addrinfo))
++        ipv6 = [a for a in addrs if ":" in a]
++        ipv4 = [a for a in addrs if ":" not in a]
++        return ipv6 + ipv4
+     except Exception as e:
+         mmsd_print(f"Failed to resolve {hostname}: {e}", verbose)
+         return []

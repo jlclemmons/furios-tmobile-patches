@@ -424,12 +424,24 @@ def main():
         # Stop any clatd@ccmniN.service instances that don't match the
         # current cellular or MMS interface (leftover from a previous
         # reconnect that changed the name, or an MMS context that's no
-        # longer active).
-        wanted = {iface for iface in (cellular_iface, mms_iface) if iface}
-        for unit in systemd.clatd_units():
-            m = CLATD_UNIT_RE.match(unit)
-            if m and m.group(1) not in wanted:
-                systemd.stop(unit)
+        # longer active). Skipped entirely in --mms-only mode: cellular_iface
+        # is never discovered there (deliberately, to keep the 5s poll
+        # cheap), so this invocation has no basis to judge whether some
+        # *other* unit is stale - it would otherwise stop a perfectly
+        # healthy cellular instance within seconds of every real dispatcher
+        # event starting it. Confirmed live: this is what silently broke
+        # cellular data for hours after this mode was added - the interface
+        # up event started clatd@ccmniN.service correctly, and the next
+        # --mms-only poll tick (up to 5s later) killed it every time, only
+        # ever noticed because Wi-Fi was masking the missing default route.
+        # A real (non-mms-only) invocation still cleans up MMS-side
+        # leftovers promptly, since it always has both ifaces in hand.
+        if not args.mms_only:
+            wanted = {iface for iface in (cellular_iface, mms_iface) if iface}
+            for unit in systemd.clatd_units():
+                m = CLATD_UNIT_RE.match(unit)
+                if m and m.group(1) not in wanted:
+                    systemd.stop(unit)
 
         if mms_iface:
             manage_mms(systemd, mms_iface, mms_dns64)

@@ -1,0 +1,30 @@
+--- a/mmsd/ofono_mms_service.py	2026-07-15 18:02:07.388221853 -0400
++++ b/mmsd/ofono_mms_service.py	2026-07-15 18:01:39.871065612 -0400
+@@ -142,7 +142,11 @@
+                     needed_ips.extend(proxy_ips)
+ 
+                     proxy_port = '80' if not ':' in proxy else proxy.split(':')[1]
+-                    resolved_proxy = f"{proxy_ips[0]}:{proxy_port}"
++                    # Same IPv6-literal bracketing requirement as resolved_url
++                    # below - unused while this carrier's MMSC config has no
++                    # proxy set, but the bug would bite the moment one is.
++                    proxy_host = f"[{proxy_ips[0]}]" if ":" in proxy_ips[0] else proxy_ips[0]
++                    resolved_proxy = f"{proxy_host}:{proxy_port}"
+ 
+                 url_parts = urlparse(mmsc)
+ 
+@@ -154,8 +158,13 @@
+                         continue
+                     needed_ips.extend(url_ips)
+ 
++                    # IPv6 literals must be bracketed in a URL host component
++                    # (RFC 3986 3.2.2) - unbracketed, most HTTP clients fail
++                    # to parse it at all rather than misreading the colons
++                    # in the address itself as a port separator.
++                    resolved_host = f"[{url_ips[0]}]" if ":" in url_ips[0] else url_ips[0]
+                     resolved_url = url_parts._replace(
+-                        netloc=f"{url_ips[0]}" + (f":{url_parts.port}" if url_parts.port else "")
++                        netloc=resolved_host + (f":{url_parts.port}" if url_parts.port else "")
+                     ).geturl()
+                 else:
+                     # Leave the URL as is, the proxy will deal with it (hopefully)
