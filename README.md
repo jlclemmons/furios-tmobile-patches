@@ -977,46 +977,45 @@ manages both bearers:
   perfectly good instance every cycle, and MMS retry storms have been
   observed to run for minutes.
 
-`clatd-percif-handler` itself was rewritten from shell to Python around
-the same time (2026-07-15) - managing two bearers pushed it well past
-"a few `mmcli`/`systemctl` calls glued together with sed/awk" into
-genuinely awkward territory. It now talks to ModemManager and systemd
-directly over D-Bus (`org.freedesktop.ModemManager1`'s `ObjectManager` for
-bearer discovery, `org.freedesktop.systemd1.Manager` for unit
-start/stop/state) instead of shelling out and scraping CLI output; only
-`ip` is still invoked as a subprocess, since hand-rolling netlink calls
-for a handful of one-off route/address queries isn't worth it. Same
-behavior throughout, verified against the shell version's live state
-after the rewrite (interface discovery, unit listing, and `ActiveState`
-checks all matched exactly), just easier to actually read.
+`clatd-percif-handler` itself was rewritten from shell to Python -
+managing two bearers pushed it well past "a few `mmcli`/`systemctl` calls
+glued together with sed/awk" into genuinely awkward territory. It talks to
+oFono and systemd directly over D-Bus (`org.ofono.Manager`/
+`ConnectionManager` for bearer discovery, `org.freedesktop.systemd1.Manager`
+for unit start/stop/state) instead of shelling out and scraping CLI
+output; only `ip` is still invoked as a subprocess, since hand-rolling
+netlink calls for a handful of one-off route/address queries isn't worth
+it.
 
 A second problem: even with the handler able to manage the MMS bearer,
 *nothing ever triggered it*. Confirmed live - sending a real MMS brought
 the bearer up, but the NetworkManager dispatcher never fired at all, for
 the same reason discovery needed a different path: NetworkManager doesn't
-manage this bearer, so it never sees the interface change state. Added
-`clatd-percif-mms-poll.timer` (5s interval) + `.service`, invoking the
-same handler with a `--mms-only` flag that skips the cellular block
-entirely (that block unconditionally rewrites config and restarts clatd
-on every invocation - fine for the dispatcher's real, comparatively rare
-up/down events, but would mean tearing down a perfectly healthy cellular
-instance every few seconds if a poll timer ever reached it).
+manage this bearer, so it never sees the interface change state. The
+`--mms-only` flag exists for exactly this: a way to invoke the handler for
+just the MMS bearer without touching the cellular block (which
+unconditionally rewrites config and restarts clatd on every invocation -
+fine for the dispatcher's real, comparatively rare up/down events, but
+not something anything should call on a tight interval).
+
+The first fix tried here was a systemd timer polling `--mms-only` every
+5s. That worked, but polling on a fixed interval regardless of whether
+anything is actually happening is the wrong shape for what's fundamentally
+an event - see "Event-driven instead of polling" below for what replaced
+it. `--mms-only` itself stayed, since something still needs a way to
+invoke just the MMS half.
 
 ### Applying the patch
 
 ```sh
 sudo install -m 755 clatd/50-clatd-percif /usr/lib/NetworkManager/dispatcher.d/50-clatd-percif
 sudo install -m 755 clatd/clatd-percif-handler /usr/libexec/clatd-percif-handler
-sudo install -m 644 clatd/clatd-percif-mms-poll.service /usr/lib/systemd/system/clatd-percif-mms-poll.service
-sudo install -m 644 clatd/clatd-percif-mms-poll.timer /usr/lib/systemd/system/clatd-percif-mms-poll.timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now clatd-percif-mms-poll.timer
 ```
 
 ### Verifying it worked
 
 ```sh
-# Force a poll cycle without waiting for the timer:
+# Manually trigger just the MMS half:
 sudo /usr/libexec/clatd-percif-handler --mms-only
 
 # Should show a second, independent instance (distinct clat-mms device,
@@ -1279,46 +1278,64 @@ native IPv6 (no CLAT involved at all), got a genuine HTTP 200 back from
 the MMSC, and the picture/text was confirmed received on the recipient's
 phone. First real, confirmed end-to-end delivery this entire investigation.
 
-This success happened with the MMS-specific `clat-mms`/poll-timer
-machinery fully disabled (see "Is dual-clatd itself a source of
-instability?" below) - meaning the fix that actually mattered was never in
-this repo's own per-bearer clatd work at all. That work is still real and
+This success happened with the MMS-specific `clat-mms` machinery fully
+disabled - meaning the fix that actually mattered was never in this
+repo's own per-bearer clatd work at all. That work is still real and
 still fixes a genuine problem (any future case where DNS64/IPv6
 resolution isn't available and `resolve_host()` falls back to IPv4), just
-not the one that was actually blocking MMS today.
+not the one that was actually blocking MMS that day.
 
 ### Is dual-clatd itself a source of instability?
 
-Raised after a long day of interface renames, restart flapping, and a
+Raised after a stretch of interface renames, restart flapping, and a
 carrier-side NAT64 outage all overlapping - reasonable to suspect the
 second clatd instance was adding to the chaos. Investigated and only
 partially true:
 
-- **One confirmed, real bug**: `clatd-percif-mms-poll.timer` runs the
-  handler in `--mms-only` mode, which deliberately skips discovering the
-  cellular interface (to keep the 5s poll cheap) - but the stale-instance
-  cleanup loop ran regardless and stopped *any* unit that was not the MMS
-  one, including a cellular instance a real dispatcher event had started
+- **One confirmed, real bug**, now fixed: the poll-based trigger that
+  used to notice the MMS bearer coming up (see "Event-driven instead of
+  polling" below - superseded entirely now) ran the handler in
+  `--mms-only` mode, which deliberately skips discovering the cellular
+  interface to keep each poll cheap - but the stale-instance cleanup loop
+  ran regardless and stopped *any* unit that was not the MMS one,
+  including a cellular instance a real dispatcher event had started
   moments earlier. Confirmed live: cellular clatd instances were being
   killed within 2-6 seconds of every start, for hours, silently masked
   because Wi-Fi was covering the missing default route. Fixed by skipping
   the cleanup loop entirely in `--mms-only` mode (it has no basis to judge
   non-MMS units anyway, since it never checked them).
 - **Not the cause of the rest**: the interface-renaming churn predates
-  this session's MMS work entirely (documented well before any dual-clatd
+  this repo's MMS work entirely (documented well before any dual-clatd
   code existed), and the carrier-side NAT64/PLAT unreachability is a
   network-side fault independent of how many local clatd instances exist.
 
-As a live experiment, the MMS clatd instance and its poll timer were
-disabled entirely for a period today, and the rest of the system reported
-as more stable during that window - but that overlapped with the same
-window the carrier-side issue was investigated, so causation isn't
-confirmed. Currently left **enabled as a fallback** (the actual MMS fix
-above doesn't strictly need it while DNS64 keeps working, but
-`resolve_host()` does fall back to it if DNS64 or IPv6 ever aren't
-available) - further isolated testing still to be done to determine
-whether it was genuinely contributing to instability beyond the one
-confirmed bug above, now that that bug itself is fixed.
+The `clat-mms` machinery itself stays in place as a fallback (see "None of
+this is needed at all" in `manage_mms()`'s own docstring - it skips
+itself entirely on any bearer that already has native IPv4), just no
+longer triggered by a timer at all - see below.
+
+### Event-driven instead of polling
+
+Feedback from Bardia: since `mmsd` never talks to NetworkManager either
+way, the better trigger point isn't a timer guessing when an MMS bearer
+might be active, but `routectld` itself - it already sits on the one
+choke point both the send and receive paths call through, right before
+either one actually needs the routing (`setup_mms_routes()`, called just
+before the POST/GET). `patches/0011-mmsd-routectld-invoke-clatd-percif-handler-on-demand.patch`
+adds exactly that: `setup_routes()` now runs `clatd-percif-handler
+--mms-only` synchronously first, before doing anything else. Guarded so
+it doesn't break installs that don't have the wrapper at all (checks the
+file exists and is executable first, skips silently otherwise) - useful
+for anyone running `mmsd`/`routectld` without this repo's per-bearer clatd
+setup, or on a carrier where the MMS bearer just has native IPv4 and
+never needs it in the first place.
+
+This makes the poll timer entirely redundant - removed
+(`clatd-percif-mms-poll.timer`/`.service` no longer exist in this repo).
+Verified live: with the MMS clatd instance stopped and the (then still
+present) poll timer disabled, a real send correctly triggered
+`clatd-percif-handler` from inside `routectld` and brought the bearer up
+before the HTTP request, no timer involved at all.
 
 ### The receive path had the exact same bug, independently
 
@@ -1347,7 +1364,9 @@ working.
 sudo patch -p1 -d /usr/lib/mmsd < patches/0008-mmsd-resolve-host-prefer-ipv6-dns64.patch
 sudo patch -p1 -d /usr/lib/mmsd < patches/0009-mmsd-bracket-ipv6-literals-in-mmsc-url.patch
 sudo patch -p1 -d /usr/lib/mmsd < patches/0010-mmsd-bracket-ipv6-literals-in-push-notification-fetch.patch
+sudo patch -p1 -d /usr/lib/mmsd < patches/0011-mmsd-routectld-invoke-clatd-percif-handler-on-demand.patch
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 systemctl --user restart mmsd
+sudo systemctl restart routectld
 ```

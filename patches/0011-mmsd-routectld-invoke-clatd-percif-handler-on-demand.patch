@@ -1,0 +1,61 @@
+--- a/routectld/routectld.py	2026-07-15 19:21:51.543723352 -0400
++++ b/routectld/routectld.py	2026-07-15 19:21:37.348353258 -0400
+@@ -5,8 +5,8 @@
+ import pwd
+ import sys
+ from argparse import ArgumentParser
+-from os import chown, chmod, environ, unlink
+-from os.path import realpath, join, dirname
++from os import access, chown, chmod, environ, unlink, X_OK
++from os.path import isfile, realpath, join, dirname
+ from pathlib import Path
+ from typing import List
+ 
+@@ -22,6 +22,8 @@
+ from mmsd.logging import mmsd_print
+ 
+ class MMSRouteController:
++    CLATD_PERCIF_HANDLER = "/usr/libexec/clatd-percif-handler"
++
+     def __init__(self, verbose=False):
+         mmsd_print("Initializing MMS route controller", verbose)
+         self.verbose = verbose
+@@ -29,6 +31,30 @@
+         self.ipr = pyroute2.IPRoute()
+         self.active_routes = []
+ 
++    async def _run_clatd_percif_handler(self):
++        # Runs the per-bearer clatd management wrapper synchronously,
++        # right before actually needing the MMS bearer's routing, instead
++        # of relying on a separate timer polling for it on some fixed
++        # interval - both the send and receive paths call setup_routes()
++        # right before their HTTP request, so this is the one place that
++        # reliably knows an MMS attempt is actually about to happen.
++        # Optional: only present on installs using the per-bearer clatd
++        # split this depends on - skip silently if it is not there, so
++        # this does not break installs without it (or that do not need it
++        # - e.g. a bearer with a native IPv4 address has no reason to run
++        # this at all).
++        if not (isfile(self.CLATD_PERCIF_HANDLER) and access(self.CLATD_PERCIF_HANDLER, X_OK)):
++            return
++        try:
++            proc = await asyncio.create_subprocess_exec(
++                self.CLATD_PERCIF_HANDLER, "--mms-only",
++                stdout=asyncio.subprocess.DEVNULL,
++                stderr=asyncio.subprocess.DEVNULL,
++            )
++            await asyncio.wait_for(proc.wait(), timeout=15)
++        except Exception as e:
++            mmsd_print(f"clatd-percif-handler invocation failed: {e}", self.verbose)
++
+     def _get_mms_interface(self) -> str:
+         bus = dbus.SystemBus()
+         manager = dbus.Interface(bus.get_object('org.ofono', '/'), 'org.ofono.Manager')
+@@ -50,6 +76,7 @@
+         return None
+ 
+     async def setup_routes(self, interface: str, ips: List[str]) -> bool:
++        await self._run_clatd_percif_handler()
+         mmsd_print(f"Setting up route for interface: {interface} with ips: {ips}", self.verbose)
+         try:
+             idx = self.ipr.link_lookup(ifname=interface)[0]

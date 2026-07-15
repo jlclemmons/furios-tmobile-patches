@@ -1,7 +1,0 @@
-[Unit]
-Description=Poll for the MMS APN context and manage its clatd instance
-Documentation=man:clatd(8)
-
-[Service]
-Type=oneshot
-ExecStart=/usr/libexec/clatd-percif-handler --mms-only
