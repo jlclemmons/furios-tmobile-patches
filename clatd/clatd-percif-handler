@@ -1,298 +1,410 @@
-#!/bin/sh
-#
-# Does the actual per-interface clatd management for the
-# 50-clatd-percif NetworkManager dispatcher script - see that script for
-# the full rationale/history (per-interface clatd@.service vs the global
-# unit, the DNS64/routing fixes for this dual-connected device, etc).
-#
-# Split out into its own script under /usr/libexec and launched detached
-# (`&`) by the dispatcher, rather than doing this work inline in the
-# dispatcher script itself: this involves several `sleep`-based retry
-# loops (waiting for ModemManager to report the bearer, waiting for the
-# interface to get its global IPv6 address, a 20s watcher loop fixing
-# clatd's self-selected address), and NetworkManager/nm-dispatcher expects
-# dispatcher scripts to return quickly. nm-dispatcher processes scripts
-# for interface events serially, so a slow dispatcher script can delay it
-# from even starting to process the *next* event - a real risk on this
-# device specifically, since the cellular link is prone to rapid up/down
-# flapping during reconnects (see repo README reconnect-storm notes).
-# Keeping all the slow work here, run detached, means the dispatcher
-# script itself only ever does cheap, synchronous guard checks before
-# handing off.
-#
-# Non-blocking single-instance lock: during rapid NM flapping (e.g. the
-# reconnect-storm bug documented in the README) the dispatcher can launch a
-# new instance of this script every couple seconds while an older one is
-# still in its ~20s watch loop. Confirmed on-device 2026-07-12 - four
-# instances piled up concurrently during a live flap, each restarting
-# clatd@<iface>.service and fighting over routes, adding real extra
-# instability on top of whatever caused the flap in the first place. Skip
-# (rather than queue/wait) if another instance already holds the lock -
-# whichever invocation runs next will see current state when it actually
-# runs regardless of what it was triggered by, so a skipped invocation
-# isn't lost information, just redundant work avoided.
-# --mms-only: used by clatd-percif-mms-poll.timer (see that unit) rather
-# than the NM dispatcher. The MMS APN context is invisible to
-# NetworkManager entirely (see the MMS_IFACE discovery block below), so
-# nothing ever triggers this script's normal dispatcher-driven path for
-# it - confirmed live 2026-07-15, sending a real MMS brought the context up
-# but never fired the dispatcher at all. A lightweight timer fills that
-# gap by polling just the MMS side. It deliberately skips the cellular
-# block entirely (not just "doesn't need to run it" - actively must not):
-# that block unconditionally rewrites config and restarts clatd every time
-# it runs, which is fine for the rare real interface-change events the
-# dispatcher fires on, but would mean tearing down and rebuilding a
-# perfectly healthy cellular clatd instance every few seconds if a poll
-# timer ever reached it too.
-MMS_ONLY=0
-[ "$1" = "--mms-only" ] && MMS_ONLY=1
+#!/usr/bin/env python3
+"""Manages per-interface clatd (464XLAT) instances for the cellular data
+bearer and, independently, the MMS bearer - see the flx1s-5g-ipv6-fix repo
+README ("Making the routing fixes persist" / "MMS routing: the missing
+per-bearer clatd instance") for the full history of why this exists and
+every collision that had to be worked around to run two clatd instances
+concurrently.
 
-exec 9>/run/clatd-percif-handler.lock
-flock -n 9 || exit 0
+Invoked two ways:
+  - By 50-clatd-percif (the NetworkManager dispatcher script) on real
+    interface up/down events - manages both the cellular and MMS bearers.
+  - By clatd-percif-mms-poll.timer, every 5s, with --mms-only. The MMS
+    bearer is oFono-native and NetworkManager never sees its lifecycle at
+    all (confirmed live: sending a real MMS brought the bearer up but
+    never fired the dispatcher), so nothing else would ever notice it
+    coming up. This mode skips the cellular block entirely: that block
+    unconditionally rewrites config and restarts clatd on every
+    invocation, which would tear down a perfectly healthy cellular
+    instance every few seconds if the poll timer ever reached it.
 
-which mmcli > /dev/null 2>&1 || exit 0
-which systemctl > /dev/null 2>&1 || exit 0
-which ip > /dev/null 2>&1 || exit 0
-which python3 > /dev/null 2>&1 || exit 0
+Talks to ModemManager and systemd directly over D-Bus rather than
+shelling out to mmcli/systemctl - only `ip` is still invoked as a
+subprocess, since there's no clean equivalent to hand-rolling netlink
+calls for what's a handful of one-off route/address queries.
+
+Non-blocking single-instance lock: during rapid NM flapping (the
+reconnect-storm bug documented in the README) invocations can pile up
+while an older one is still mid-watch-loop - confirmed on-device
+2026-07-12, four instances piled up concurrently during a live flap, each
+restarting clatd@<iface>.service and fighting over routes. Skip (rather
+than queue/wait) if another instance already holds the lock - whichever
+invocation runs next will see current state when it actually runs
+regardless of what it was triggered by, so a skipped invocation isn't
+lost information, just redundant work avoided.
+"""
+
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import time
+
+import dbus
+
+LOCK_PATH = "/run/clatd-percif-handler.lock"
 
 # This carrier's (US Mobile / T-Mobile) internal DNS64 resolvers, seen on
 # both the fast.t-mobile.com and wholesale APNs - stable carrier
 # infrastructure, not tied to any particular PDP session.
-DNS64_SERVERS="fd00:976a::9 fd00:976a::10"
+DNS64_SERVERS = ["fd00:976a::9", "fd00:976a::10"]
 
-# An interface's "up" dispatcher event fires as soon as the kernel netdev
-# comes up - ModemManager/ofono2mm can take a moment longer to catch up and
-# report the corresponding bearer as connected, especially right after a
-# reconnect. Retry rather than giving up on the first empty result.
-CELLULAR_IFACE=""
-retry=0
-while [ $retry -lt 8 ] && [ -z "$CELLULAR_IFACE" ]; do
-    [ $retry -gt 0 ] && sleep 1
-    for modem_path in $(mmcli -L 2>/dev/null | grep -oE '/Modem/[0-9]+'); do
-        modem_idx=${modem_path##*/}
-        for bearer_path in $(mmcli -m "$modem_idx" 2>/dev/null | grep -oE '/Bearer/[0-9]+'); do
-            bearer_idx=${bearer_path##*/}
-            bearer_info=$(mmcli -b "$bearer_idx" 2>/dev/null)
-            if echo "$bearer_info" | grep -q 'connected: *yes'; then
-                iface=$(echo "$bearer_info" | sed -n 's/.*interface: *//p' | head -1)
-                if [ -n "$iface" ]; then
-                    CELLULAR_IFACE="$iface"
-                    break 2
-                fi
-            fi
-        done
-    done
-    retry=$((retry + 1))
-done
+MM_BUS = "org.freedesktop.ModemManager1"
+MM_PATH = "/org/freedesktop/ModemManager1"
+MM_BEARER_IFACE = "org.freedesktop.ModemManager1.Bearer"
 
-# The MMS APN context is oFono-native - ModemManager never sees it as a
-# bearer at all (confirmed live: `mmcli -m <idx>` only ever lists the main
-# data APN's bearers), so it needs its own discovery path directly against
-# oFono, separate from the ModemManager-based lookup above. Only active
-# while actually sending/receiving an MMS (mmsd brings the context up on
-# demand) - MMS_IFACE ending up empty here is the normal, common case, not
-# a failure; the cleanup loop below just won't have anything MMS-related to
-# preserve when that's true.
-MMS_IFACE=$(python3 - <<'PYEOF' 2>/dev/null
-import dbus
-try:
-    bus = dbus.SystemBus()
-    manager = dbus.Interface(bus.get_object('org.ofono', '/'), 'org.ofono.Manager')
-    for modem_path, _ in manager.GetModems():
-        cm = dbus.Interface(bus.get_object('org.ofono', modem_path), 'org.ofono.ConnectionManager')
-        for _ctx_path, ctx_props in cm.GetContexts():
-            if str(ctx_props.get('Type')) != 'mms' or not ctx_props.get('Active'):
-                continue
-            settings = ctx_props.get('Settings', {})
-            ipv6 = ctx_props.get('IPv6.Settings', {})
-            iface = settings.get('Interface') or ipv6.get('Interface')
-            if iface:
-                print(str(iface))
-                raise SystemExit
-except Exception:
-    pass
-PYEOF
-)
+OFONO_BUS = "org.ofono"
+OFONO_MANAGER_IFACE = "org.ofono.Manager"
+OFONO_CM_IFACE = "org.ofono.ConnectionManager"
 
-# Stop any clatd@ccmniN.service instances that don't match the current
-# cellular or MMS interface (leftover from a previous reconnect that
-# changed the name, or an MMS context that's no longer active).
-for unit in $(systemctl list-units --all --plain --no-legend 'clatd@ccmni*.service' 2>/dev/null | awk '{print $1}'); do
-    stale_iface=$(echo "$unit" | sed -n 's/^clatd@\(.*\)\.service$/\1/p')
-    if [ "$stale_iface" != "$CELLULAR_IFACE" ] && [ "$stale_iface" != "$MMS_IFACE" ]; then
-        systemctl --no-block stop "$unit" 2>/dev/null
-    fi
-done
+SYSTEMD_BUS = "org.freedesktop.systemd1"
+SYSTEMD_PATH = "/org/freedesktop/systemd1"
+SYSTEMD_MANAGER_IFACE = "org.freedesktop.systemd1.Manager"
+SYSTEMD_UNIT_IFACE = "org.freedesktop.systemd1.Unit"
 
-# MMS routing: give the MMS APN context (when active) its own clatd
-# instance, entirely separate from the cellular one below. Placed *before*
-# the cellular block deliberately - that block's address-correction
-# watcher can `exit 0` the whole script early (see its "systemctl is-active
-# ... || exit 0" line), which would otherwise skip this section any time
-# that happens to fire first.
-#
 # Two clatd instances can't just run with default settings simultaneously
-# - confirmed live 2026-07-15 getting MMS working at all, each item below
+# - confirmed live 2026-07-15 getting MMS working at all, each value below
 # corresponds to one collision hit along the way:
 #   - its own TUN device name (clat-dev) - both instances default to the
 #     same "clat" device name and the second one to start fails outright
 #     ("Unable to attach tun device clat... Device or resource busy").
 #   - its own IPv4 CLAT address (clat-v4-addr) - would otherwise collide
 #     with the cellular instance's 192.0.0.1.
-#   - an explicit clat-v6-addr rather than the default "shared"
-#     auto-selection - with two active cellular-ish interfaces present,
-#     clatd's own route-based address selection can't tell them apart and
-#     picked the *cellular* instance's address for the MMS instance
-#     instead of its own, which then collided with a route the cellular
-#     instance already owned.
-#   - v4-defaultroute-enable=0 - the MMS instance must NOT become the
-#     system's IPv4 default route; that stays with the cellular instance
-#     for general internet traffic. The MMS instance only needs to carry
-#     traffic to the carrier's own private (RFC1918) address space - that's
-#     where the MMSC lives (confirmed live: every backend address mmsd's
-#     retry loop hit sending a test MMS was 10.x), which the general
-#     internet-facing NAT64 translator has no path to at all, explaining
-#     why MMS sends were reported "sent" by mmsd but never actually left
-#     the device.
 #   - its own route-table - both instances default to the same table
 #     (0xc1a7) otherwise, which collides at the "ip -6 rule add" step
 #     clatd does internally (hardcoded prio 0, not configurable - this is
 #     the only available way to keep the two rules from colliding). Wants
 #     decimal here, not the "0x..." form the built-in default is
 #     documented in - "0xc1a8 - integer expected" otherwise.
-MMS_CLAT_DEV=clat-mms
-MMS_CLAT_V4_ADDR=192.0.0.2
-MMS_ROUTE_TABLE=49576
+MMS_CLAT_DEV = "clat-mms"
+MMS_CLAT_V4_ADDR = "192.0.0.2"
+MMS_ROUTE_TABLE = 49576
 # The carrier's own private address space, reached only via the MMS
-# context - not a general default route (see v4-defaultroute-enable=0
-# above). 10.0.0.0/8 rather than the exact addresses seen so far, since the
-# MMSC round-robins across many backend addresses within it and there's no
-# reason to expect that list is exhaustive or stable.
-MMS_PRIVATE_RANGE=10.0.0.0/8
+# context - not a general default route (v4-defaultroute-enable=0 in
+# manage_mms below). 10.0.0.0/8 rather than the exact addresses seen so
+# far, since the MMSC round-robins across many backend addresses within it
+# and there's no reason to expect that list is exhaustive or stable.
+MMS_PRIVATE_RANGE = "10.0.0.0/8"
 
-if [ -n "$MMS_IFACE" ] && systemctl is-active "clatd@${MMS_IFACE}.service" > /dev/null 2>&1; then
-    # Already up and managing this exact interface - nothing to do. Without
-    # this check, clatd-percif-mms-poll.timer (see that unit) would
-    # needlessly restart an already-healthy instance every poll interval
-    # for as long as an MMS send is in flight, which can be minutes (the
-    # MMSC's own retry storm observed live 2026-07-15 kept going for 3+
-    # minutes across 10+ backend addresses).
-    ip route replace "$MMS_PRIVATE_RANGE" dev "$MMS_CLAT_DEV" 2>/dev/null
-elif [ -n "$MMS_IFACE" ]; then
-    MMS_SRC_ADDR=""
-    i=0
-    while [ $i -lt 5 ]; do
-        MMS_SRC_ADDR=$(ip -6 -o addr show dev "$MMS_IFACE" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-        [ -n "$MMS_SRC_ADDR" ] && break
-        sleep 1
-        i=$((i + 1))
-    done
+CLATD_UNIT_RE = re.compile(r"^clatd@(.*)\.service$")
+IP6_RULE_RE = re.compile(r"from (\S+) to (\S+) fwmark")
 
-    if [ -n "$MMS_SRC_ADDR" ]; then
-        mkdir -p /etc/clatd
-        printf 'v4-conncheck-enable=0\nv4-defaultroute-enable=0\ndns64-servers=%s\nclat-dev=%s\nclat-v4-addr=%s\nclat-v6-addr=%s\nroute-table=%s\n' \
-            "$(echo $DNS64_SERVERS | tr ' ' ',')" "$MMS_CLAT_DEV" "$MMS_CLAT_V4_ADDR" "$MMS_SRC_ADDR" "$MMS_ROUTE_TABLE" \
-            > "/etc/clatd/${MMS_IFACE}.conf"
 
-        for dns in $DNS64_SERVERS; do
-            ip -6 route replace "${dns}/128" dev "$MMS_IFACE" src "$MMS_SRC_ADDR" 2>/dev/null
-        done
+def run_ip(*args):
+    subprocess.run(["ip", *args], capture_output=True)
 
-        systemctl --no-block restart "clatd@${MMS_IFACE}.service"
 
-        # No need for the cellular block's 20s self-selected-address
-        # watcher here - clat-v6-addr is given explicitly above rather
-        # than relying on clatd's own auto-detection, which is exactly
-        # what that watcher exists to catch and correct. Just wait for the
-        # instance to come up, then point the carrier-private range at it.
-        i=0
-        while [ $i -lt 10 ]; do
-            sleep 1
-            i=$((i + 1))
-            if systemctl is-active "clatd@${MMS_IFACE}.service" > /dev/null 2>&1; then
-                ip route replace "$MMS_PRIVATE_RANGE" dev "$MMS_CLAT_DEV" 2>/dev/null
-                break
-            fi
-        done
-    fi
-fi
+def ipv6_global_addr(iface):
+    result = subprocess.run(
+        ["ip", "-6", "-o", "addr", "show", "dev", iface, "scope", "global"],
+        capture_output=True,
+        text=True,
+    )
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 4:
+            return fields[3].split("/")[0]
+    return None
 
-if [ "$MMS_ONLY" = "0" ] && [ -n "$CELLULAR_IFACE" ]; then
-    # clatd@.service hardcodes "-c /etc/clatd/%i.conf" and refuses to start
-    # at all if that file is missing ("Config file passed on cmdline
-    # doesn't exist"). The interface name isn't a small fixed set - new
-    # ccmniN values keep showing up across reconnects/RAT changes - so
-    # pre-creating a handful of them doesn't scale. (Re)write it every time
-    # instead of relying on any fixed set existing ahead of time or staying
-    # in sync by hand. dns64-servers= points discovery directly at the
-    # carrier's own resolvers instead of the system resolver - the system
-    # resolver (systemd-resolved) prefers Wi-Fi's public resolver over the
-    # carrier's when both are connected, which can't synthesize this
-    # carrier's NAT64 prefix and made discovery fail even with the routes
-    # below in place.
-    mkdir -p /etc/clatd
-    printf 'v4-conncheck-enable=0\ndns64-servers=%s\n' \
-        "$(echo $DNS64_SERVERS | tr ' ' ',')" \
-        > "/etc/clatd/${CELLULAR_IFACE}.conf"
 
-    # The interface itself coming "up" doesn't mean its global address is
-    # configured yet - oFono/NetworkManager can take a moment longer to
-    # push that. Wait briefly rather than proceeding with an empty
-    # SRC_ADDR, since clatd@.service has no Restart= and a bad first
-    # attempt (e.g. DNS64 discovery hanging because the route lacked a
-    # usable source) just stays dead until the next interface event.
-    SRC_ADDR=""
-    i=0
-    while [ $i -lt 5 ]; do
-        SRC_ADDR=$(ip -6 -o addr show dev "$CELLULAR_IFACE" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-        [ -n "$SRC_ADDR" ] && break
-        sleep 1
-        i=$((i + 1))
-    done
+def wait_for_addr(iface, attempts=5, delay=1):
+    """The interface itself coming "up" doesn't mean its global address is
+    configured yet - oFono/NetworkManager can take a moment longer to push
+    that. Retry rather than proceeding with no usable source address,
+    since clatd@.service has no Restart= and a bad first attempt just
+    stays dead until the next invocation."""
+    for i in range(attempts):
+        addr = ipv6_global_addr(iface)
+        if addr:
+            return addr
+        if i + 1 < attempts:
+            time.sleep(delay)
+    return None
 
-    for dns in $DNS64_SERVERS; do
-        ip -6 route replace "${dns}/128" dev "$CELLULAR_IFACE" ${SRC_ADDR:+src "$SRC_ADDR"} 2>/dev/null
-    done
 
-    systemctl --no-block restart "clatd@${CELLULAR_IFACE}.service"
+class Systemd:
+    def __init__(self, bus):
+        self.bus = bus
+        self.manager = dbus.Interface(
+            bus.get_object(SYSTEMD_BUS, SYSTEMD_PATH), SYSTEMD_MANAGER_IFACE
+        )
+
+    def restart(self, unit):
+        self.manager.RestartUnit(unit, "replace")
+
+    def stop(self, unit):
+        try:
+            self.manager.StopUnit(unit, "replace")
+        except dbus.exceptions.DBusException:
+            pass
+
+    def is_active(self, unit):
+        try:
+            path = self.manager.GetUnit(unit)
+        except dbus.exceptions.DBusException:
+            return False
+        props = dbus.Interface(
+            self.bus.get_object(SYSTEMD_BUS, path), "org.freedesktop.DBus.Properties"
+        )
+        return str(props.Get(SYSTEMD_UNIT_IFACE, "ActiveState")) == "active"
+
+    def clatd_units(self):
+        """All currently-loaded clatd@ccmniN.service units, regardless of
+        state - used to find leftovers from a previous interface name
+        after a reconnect."""
+        units = self.manager.ListUnitsByPatterns(
+            dbus.Array([], signature="s"), dbus.Array(["clatd@*"], signature="s")
+        )
+        return [str(u[0]) for u in units]
+
+
+def discover_cellular_iface(bus, attempts=8, delay=1):
+    """An interface's "up" dispatcher event fires as soon as the kernel
+    netdev comes up - ModemManager/ofono2mm can take a moment longer to
+    catch up and report the corresponding bearer as connected, especially
+    right after a reconnect. Retry rather than giving up on the first
+    empty result."""
+    om = dbus.Interface(bus.get_object(MM_BUS, MM_PATH), "org.freedesktop.DBus.ObjectManager")
+    for i in range(attempts):
+        try:
+            objects = om.GetManagedObjects()
+        except dbus.exceptions.DBusException:
+            objects = {}
+        for _path, ifaces in objects.items():
+            bearer = ifaces.get(MM_BEARER_IFACE)
+            if not bearer or not bool(bearer.get("Connected", False)):
+                continue
+            iface = str(bearer.get("Interface", ""))
+            if iface:
+                return iface
+        if i + 1 < attempts:
+            time.sleep(delay)
+    return None
+
+
+def discover_mms_iface(bus):
+    """The MMS APN context is oFono-native - ModemManager never sees it as
+    a bearer at all (confirmed live: ModemManager's own bearer list only
+    ever contains the main data APN's bearers), so it needs its own
+    discovery path directly against oFono, separate from the
+    ModemManager-based lookup above. Only active while actually
+    sending/receiving an MMS (mmsd brings the context up on demand) -
+    returning None here is the normal, common case, not a failure; the
+    stale-unit cleanup just won't have anything MMS-related to preserve
+    when that's true."""
+    try:
+        manager = dbus.Interface(bus.get_object(OFONO_BUS, "/"), OFONO_MANAGER_IFACE)
+        for modem_path, _props in manager.GetModems():
+            cm = dbus.Interface(bus.get_object(OFONO_BUS, modem_path), OFONO_CM_IFACE)
+            for _ctx_path, ctx_props in cm.GetContexts():
+                if str(ctx_props.get("Type")) != "mms" or not ctx_props.get("Active"):
+                    continue
+                settings = ctx_props.get("Settings", {})
+                ipv6 = ctx_props.get("IPv6.Settings", {})
+                iface = settings.get("Interface") or ipv6.get("Interface")
+                if iface:
+                    return str(iface)
+    except dbus.exceptions.DBusException:
+        pass
+    return None
+
+
+def write_clatd_conf(iface, *, v4_defaultroute_enable=True, clat_dev=None, clat_v4_addr=None, clat_v6_addr=None, route_table=None):
+    """clatd@.service hardcodes "-c /etc/clatd/%i.conf" and refuses to
+    start at all if that file is missing ("Config file passed on cmdline
+    doesn't exist"). The interface name isn't a small fixed set - new
+    ccmniN values keep showing up across reconnects/RAT changes - so
+    pre-creating a handful of them doesn't scale. (Re)write it every time
+    instead of relying on any fixed set existing ahead of time. The
+    dns64-servers= line points discovery directly at the carrier's own
+    resolvers instead of the system resolver - the system resolver
+    (systemd-resolved) prefers Wi-Fi's public resolver over the carrier's
+    when both are connected, which can't synthesize this carrier's NAT64
+    prefix and made discovery fail even with routes to it in place."""
+    lines = [
+        "v4-conncheck-enable=0",
+        f"dns64-servers={','.join(DNS64_SERVERS)}",
+    ]
+    if not v4_defaultroute_enable:
+        lines.append("v4-defaultroute-enable=0")
+    if clat_dev:
+        lines.append(f"clat-dev={clat_dev}")
+    if clat_v4_addr:
+        lines.append(f"clat-v4-addr={clat_v4_addr}")
+    if clat_v6_addr:
+        lines.append(f"clat-v6-addr={clat_v6_addr}")
+    if route_table is not None:
+        lines.append(f"route-table={route_table}")
+
+    os.makedirs("/etc/clatd", exist_ok=True)
+    with open(f"/etc/clatd/{iface}.conf", "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def add_dns64_routes(iface, src_addr):
+    for dns in DNS64_SERVERS:
+        args = ["-6", "route", "replace", f"{dns}/128", "dev", iface]
+        if src_addr:
+            args += ["src", src_addr]
+        run_ip(*args)
+
+
+def manage_mms(systemd, mms_iface):
+    """Give the MMS APN context its own clatd instance, entirely separate
+    from the cellular one in manage_cellular() below - see the repo
+    README ("MMS routing: the missing per-bearer clatd instance") for the
+    full rationale and every collision this works around.
+
+    v4-defaultroute-enable=0 (via write_clatd_conf below) - the MMS
+    instance must NOT become the system's IPv4 default route; that stays
+    with the cellular instance for general internet traffic. The MMS
+    instance only needs to carry traffic to the carrier's own private
+    (RFC1918) address space - that's where the MMSC lives (confirmed
+    live: every backend address mmsd's retry loop hit sending a test MMS
+    was 10.x), which the general internet-facing NAT64 translator has no
+    path to at all - explaining why MMS sends were reported "sent" by
+    mmsd but never actually left the device.
+
+    An explicit clat-v6-addr, rather than the default "shared"
+    auto-selection - with two active cellular-ish interfaces present,
+    clatd's own route-based address selection can't tell them apart and
+    picked the *cellular* instance's address for the MMS instance
+    instead of its own, which then collided with a route the cellular
+    instance already owned. Also means this doesn't need the cellular
+    path's 20s self-selected-address watcher - that watcher exists
+    specifically to catch and correct exactly the auto-detection mistake
+    an explicit address sidesteps.
+    """
+    unit = f"clatd@{mms_iface}.service"
+    if systemd.is_active(unit):
+        # Already up and healthy - nothing to do. Without this check, the
+        # poll timer would restart an already-healthy instance every poll
+        # interval for as long as a send is in flight, which can be
+        # minutes (the MMSC's own retry storm has been observed live to
+        # run for 3+ minutes across 10+ backend addresses).
+        run_ip("route", "replace", MMS_PRIVATE_RANGE, "dev", MMS_CLAT_DEV)
+        return
+
+    src_addr = wait_for_addr(mms_iface)
+    if not src_addr:
+        return
+
+    write_clatd_conf(
+        mms_iface,
+        v4_defaultroute_enable=False,
+        clat_dev=MMS_CLAT_DEV,
+        clat_v4_addr=MMS_CLAT_V4_ADDR,
+        clat_v6_addr=src_addr,
+        route_table=MMS_ROUTE_TABLE,
+    )
+    add_dns64_routes(mms_iface, src_addr)
+    systemd.restart(unit)
+
+    # Just wait for the instance to come up, then point the
+    # carrier-private range at it.
+    for _ in range(10):
+        time.sleep(1)
+        if systemd.is_active(unit):
+            run_ip("route", "replace", MMS_PRIVATE_RANGE, "dev", MMS_CLAT_DEV)
+            break
+
+
+def manage_cellular(iface, systemd):
+    unit = f"clatd@{iface}.service"
+
+    write_clatd_conf(iface)
+
+    src_addr = wait_for_addr(iface)
+    add_dns64_routes(iface, src_addr)
+    systemd.restart(unit)
 
     # Watch for up to 20s and check/fix clatd's self-selected address.
     # Keeps re-checking for the whole window rather than stopping at the
-    # first sighting of the rule, since a closely-following dispatcher
-    # invocation (e.g. a "down" then "up" pair from the same reconnect)
-    # can restart clatd again partway through, which would otherwise race
-    # a watcher that already moved on. Already running detached (this
-    # whole script was launched with `&` by the dispatcher), so no need
-    # for a second layer of backgrounding here.
-    i=0
-    fixed_once=0
-    while [ $i -lt 20 ]; do
-        sleep 1
-        i=$((i + 1))
-        systemctl is-active "clatd@${CELLULAR_IFACE}.service" > /dev/null 2>&1 || exit 0
+    # first sighting of the rule, since a closely-following invocation
+    # (e.g. a "down" then "up" pair from the same reconnect) can restart
+    # clatd again partway through, which would otherwise race a watcher
+    # that already moved on.
+    fixed_once = False
+    for _ in range(20):
+        time.sleep(1)
+        if not systemd.is_active(unit):
+            return
 
-        rule=$(ip -6 rule show 2>/dev/null | grep 'fwmark 0xc1a7')
-        [ -z "$rule" ] && continue
-
-        prefix=$(echo "$rule" | sed -n 's/.*from \([^ ]*\) to.*/\1/p')
-        picked_addr=$(echo "$rule" | sed -n 's/.*to \([^ ]*\) fwmark.*/\1/p')
-        [ -z "$prefix" ] || [ -z "$picked_addr" ] && continue
-
-        real_addr=$(ip -6 -o addr show dev "$CELLULAR_IFACE" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-        [ -z "$real_addr" ] && continue
-
-        if [ "$picked_addr" = "$real_addr" ]; then
-            # Correct - but only stop watching once we've seen this
-            # hold steady past our own most recent fix, in case another
-            # restart is still in flight.
-            [ $fixed_once -eq 0 ] && break
-            sleep 2
+        rule_output = subprocess.run(
+            ["ip", "-6", "rule", "show"], capture_output=True, text=True
+        ).stdout
+        match = next((line for line in rule_output.splitlines() if "fwmark 0xc1a7" in line), None)
+        if not match:
             continue
-        fi
 
-        ip -6 route replace "$prefix" dev "$CELLULAR_IFACE" src "$real_addr" 2>/dev/null
-        systemctl --no-block restart "clatd@${CELLULAR_IFACE}.service"
-        fixed_once=1
-        sleep 2
-    done
-fi
+        m = IP6_RULE_RE.search(match)
+        if not m:
+            continue
+        prefix, picked_addr = m.group(1), m.group(2)
+
+        real_addr = ipv6_global_addr(iface)
+        if not real_addr:
+            continue
+
+        if picked_addr == real_addr:
+            # Correct - but only stop watching once we've seen this hold
+            # steady past our own most recent fix, in case another
+            # restart is still in flight.
+            if not fixed_once:
+                break
+            time.sleep(2)
+            continue
+
+        run_ip("-6", "route", "replace", prefix, "dev", iface, "src", real_addr)
+        systemd.restart(unit)
+        fixed_once = True
+        time.sleep(2)
+
+
+def main():
+    mms_only = "--mms-only" in sys.argv[1:]
+
+    lock_file = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+
+    try:
+        bus = dbus.SystemBus()
+        systemd = Systemd(bus)
+
+        cellular_iface = discover_cellular_iface(bus)
+        mms_iface = discover_mms_iface(bus)
+
+        # Stop any clatd@ccmniN.service instances that don't match the
+        # current cellular or MMS interface (leftover from a previous
+        # reconnect that changed the name, or an MMS context that's no
+        # longer active).
+        wanted = {iface for iface in (cellular_iface, mms_iface) if iface}
+        for unit in systemd.clatd_units():
+            m = CLATD_UNIT_RE.match(unit)
+            if m and m.group(1) not in wanted:
+                systemd.stop(unit)
+
+        if mms_iface:
+            manage_mms(systemd, mms_iface)
+
+        # --mms-only stops here deliberately - manage_cellular()
+        # unconditionally rewrites config and restarts clatd on every
+        # invocation, which is fine for the dispatcher's real,
+        # comparatively rare up/down events, but would mean tearing down
+        # a perfectly healthy cellular instance every few seconds if the
+        # poll timer ever reached it.
+        if mms_only:
+            return
+
+        if cellular_iface:
+            manage_cellular(cellular_iface, systemd)
+    except dbus.exceptions.DBusException as error:
+        print(f"clatd-percif-handler: D-Bus error: {error}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

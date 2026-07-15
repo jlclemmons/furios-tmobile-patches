@@ -971,11 +971,24 @@ manages both bearers:
   script, deliberately - the cellular block's own address-correction
   watcher can `exit 0` the whole script early, which would otherwise skip
   the MMS section entirely whenever that fires first.
-- An idempotency check (`systemctl is-active` before doing anything) skips
-  re-running setup entirely when the MMS instance is already up and
+- An idempotency check (an `ActiveState` query before doing anything)
+  skips re-running setup entirely when the MMS instance is already up and
   healthy - without it, a poll landing mid-send would restart a
   perfectly good instance every cycle, and MMS retry storms have been
   observed to run for minutes.
+
+`clatd-percif-handler` itself was rewritten from shell to Python around
+the same time (2026-07-15) - managing two bearers pushed it well past
+"a few `mmcli`/`systemctl` calls glued together with sed/awk" into
+genuinely awkward territory. It now talks to ModemManager and systemd
+directly over D-Bus (`org.freedesktop.ModemManager1`'s `ObjectManager` for
+bearer discovery, `org.freedesktop.systemd1.Manager` for unit
+start/stop/state) instead of shelling out and scraping CLI output; only
+`ip` is still invoked as a subprocess, since hand-rolling netlink calls
+for a handful of one-off route/address queries isn't worth it. Same
+behavior throughout, verified against the shell version's live state
+after the rewrite (interface discovery, unit listing, and `ActiveState`
+checks all matched exactly), just easier to actually read.
 
 A second problem: even with the handler able to manage the MMS bearer,
 *nothing ever triggered it*. Confirmed live - sending a real MMS brought
