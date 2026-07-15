@@ -2,11 +2,11 @@
 Description=Poll for the MMS APN context and manage its clatd instance
 Documentation=man:clatd(8)
 
-# The MMS APN context (see clatd-percif-handler's MMS_IFACE discovery) is
-# oFono-native and invisible to NetworkManager entirely, so nothing ever
-# fires the normal 50-clatd-percif dispatcher for it - confirmed live
-# 2026-07-15, sending a real MMS brought the context up but never
-# triggered the dispatcher. This timer is the only thing that notices.
+# The MMS APN context (see clatd-percif-handler's discover_context() call
+# for Type "mms") is oFono-native and invisible to NetworkManager entirely,
+# so nothing ever fires the normal 50-clatd-percif dispatcher for it -
+# sending a real MMS brings the context up but never triggers the
+# dispatcher. This timer is the only thing that notices.
 #
 # 5s balances catching an MMS send's *first* attempt promptly (mmsd's own
 # retry loop against the MMSC gives plenty of further chances even if this

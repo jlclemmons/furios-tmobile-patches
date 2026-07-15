@@ -17,23 +17,17 @@
 # The cellular bearer's kernel interface name (ccmni0, ccmni1, ccmni2, ...)
 # is not fixed - it's been observed to change across reconnects and RAT
 # changes on this modem. Rather than hardcoding one, the actual work (in
-# /usr/libexec/clatd-percif-handler, see that script) asks ModemManager
-# which interface currently backs the connected bearer, each time it runs,
-# and makes sure only that clatd@<iface>.service instance is running -
-# stopping any other clatd@ccmniN.service left over from a previous
-# interface name.
+# /usr/libexec/clatd-percif-handler, see that script) asks oFono which
+# interface currently backs the connected bearer, each time it runs, and
+# makes sure only that clatd@<iface>.service instance is running - stopping
+# any other clatd@ccmniN.service left over from a previous interface name.
 #
 # The handler also manages a *second*, independent clatd instance for the
 # MMS APN context (see "MMS routing" in clatd-percif-handler): that
-# interface only has an IPv6 address and is invisible to ModemManager
-# entirely (it's an oFono-native MMS context, not something ModemManager
-# exposes as a bearer), so without its own translator every IPv4 attempt on
-# it - including reaching the carrier's own internal MMSC - falls through
-# to the general cellular clatd instance instead, which has no route to
-# that carrier-private address space. Confirmed live 2026-07-15: MMS sends
-# reported "sent" by mmsd but silently never left the device, hanging
-# forever against the MMSC's private 10.x addresses specifically, while
-# general internet through the same general clatd instance worked fine.
+# interface only has an IPv6 address, and without its own translator every
+# IPv4 attempt on it - including reaching the carrier's own internal MMSC -
+# falls through to the general cellular clatd instance instead, which has
+# no route to that carrier-private address space.
 #
 # ROUTING FIXES: the handler script also carries fixes for DNS64 discovery
 # and clatd's own address selection both silently resolving via Wi-Fi
