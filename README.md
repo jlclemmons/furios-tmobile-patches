@@ -1320,11 +1320,33 @@ available) - further isolated testing still to be done to determine
 whether it was genuinely contributing to instability beyond the one
 confirmed bug above, now that that bug itself is fixed.
 
+### The receive path had the exact same bug, independently
+
+`patches/0008`/`0009` above only covered *sending* - `ofono_mms_service.py`.
+The receive path (`ofono_push_notification.py`: handles the incoming WAP
+Push notification, then does an HTTP GET against the MMSC to fetch the
+actual content) is a separate file with its own copy of the same
+resolve-then-connect logic, not a shared code path. It already benefited
+from the `resolve_host()` fix (that function itself is shared), but had
+its own independent, unfixed copy of the URL-bracketing bug.
+
+`patches/0010-mmsd-bracket-ipv6-literals-in-push-notification-fetch.patch`
+- same fix as `0009`, applied to this file's own copy of the logic (and
+the same currently-unused proxy-address path too).
+
+**Verified end-to-end, live, 2026-07-15**: a real incoming picture MMS
+notification (from the same test recipient) fetched via
+`http://[2607:7700:0:2:0:2:abe:5147]/mmsc?...` - bracketed correctly this
+time - got HTTP 200, downloaded the full content (SMIL + a JPEG
+attachment), and displayed correctly in Chatty. Both directions confirmed
+working.
+
 ### Applying the `mmsd` patches
 
 ```sh
 sudo patch -p1 -d /usr/lib/mmsd < patches/0008-mmsd-resolve-host-prefer-ipv6-dns64.patch
 sudo patch -p1 -d /usr/lib/mmsd < patches/0009-mmsd-bracket-ipv6-literals-in-mmsc-url.patch
+sudo patch -p1 -d /usr/lib/mmsd < patches/0010-mmsd-bracket-ipv6-literals-in-push-notification-fetch.patch
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 systemctl --user restart mmsd
