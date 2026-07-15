@@ -1045,13 +1045,148 @@ ip -brief addr show ccmni1                   # DOWN
 `clatd-percif-handler` correctly refused to configure `clatd` with no real
 source address to bind to (rather than silently misconfiguring it), so
 this isn't a bug in this fix - the underlying bearer genuinely wasn't
-usable no matter how it was routed. Also observed around the same time:
-`ofonod` continuously logging `Error 44 setting pref mode`, roughly every
-2 seconds, for hours - present since before this investigation started,
-survived both an airplane-mode toggle and a full reboot. Given it survives
-a full reboot, this isn't stuck daemon state; it's either a persistent
-setting being rejected on every attempt or a modem-firmware-level state a
-plain AP reboot doesn't reset. Worth its own dedicated investigation -
-likely needs `ofono2mm`/RIL-level debugging to find what "pref mode" is
-being set and why the modem rejects it, possibly starting with whether a
-full modem power-cycle (not just an AP reboot) clears it.
+usable no matter how it was routed.
+
+### `Error 44 setting pref mode` - resolved 2026-07-15
+
+The above coincided with `ofonod` continuously logging `Error 44 setting
+pref mode` roughly every 2 seconds, for hours - present since before this
+investigation started, and survived both an airplane-mode toggle and a
+full reboot. Chased down with debug instrumentation added to
+`ofono-binder-plugin`'s `binder_network.c` (temporary, not committed -
+logged every input to `binder_network_actual_pref_modes()`, which ANDs
+together several bitmasks to decide which RATs the modem is actually
+allowed to use). Output pinpointed it immediately:
+
+```
+settings->techs=0xf settings->pref=0x7 supported=0xf net->allowed_modes=0xf
+radio_state=10 really_allowed=0xf result=0x7
+```
+
+`0x7` = GSM|UMTS|LTE. `0x8` (NR/5G) is missing from `pref` specifically -
+every other input has it. `44` itself is `RADIO_ERROR_INVALID_ARGUMENTS`
+(from `/usr/include/gbinder-radio/radio_types.h`), not an OEM-opaque code -
+the modem was rejecting the plugin's periodic attempt to (re-)request a
+technology preference that excluded NR, presumably because the network had
+already granted NR and the modem saw the request as invalid given its own
+current state.
+
+`settings->pref` traces back to oFono's own `RadioSettings.TechnologyPreference`
+D-Bus property, which is **persisted to disk** - explaining why it survived
+a reboot. Something had previously set it to `"lte"` rather than `"nr"` or
+`"any"`, and it stayed stuck there indefinitely regardless of the modem's
+real capability:
+
+```sh
+dbus-send --system --print-reply --dest=org.ofono /ril_0 \
+  org.ofono.RadioSettings.SetProperty string:"TechnologyPreference" variant:string:"nr"
+```
+
+Verified: zero recurrences after, persisted correctly across an `ofono`
+restart. This is a one-time manual remediation for a persisted setting, not
+a file this repo tracks - if you hit the same loop, check
+`org.ofono.RadioSettings.GetProperties`'s `TechnologyPreference` value
+first.
+
+### Duplicate/stale dispatcher scripts - resolved 2026-07-15
+
+NetworkManager runs dispatcher scripts from **both**
+`/etc/NetworkManager/dispatcher.d/` and
+`/usr/lib/NetworkManager/dispatcher.d/` when a same-named script exists in
+both. An old, pre-MMS-extension copy of `50-clatd-percif` (plus a
+`.pre-split-bak`) was still sitting in `/etc/` from an earlier session,
+executable, alongside the current one in `/usr/lib/`. The stale copy
+predated the `clat-mms` self-loop guard (see "Extending the dispatcher"
+above), so it kept reacting to the MMS clatd instance's own tun device
+coming up/down. Removed:
+
+```sh
+sudo rm /etc/NetworkManager/dispatcher.d/50-clatd-percif \
+        /etc/NetworkManager/dispatcher.d/50-clatd-percif.pre-split-bak
+```
+
+Also re-confirmed the stock package dispatcher
+(`/usr/lib/NetworkManager/dispatcher.d/50-clatd`) was still executable
+despite `clatd.service` being masked (commit `285c8db`). Masking the
+*target* doesn't stop `clatd@.service`'s `Conflicts=clatd.service` from
+still firing on every attempted (if doomed) restart of it - the conflict
+resolution runs before systemd discovers the target is masked, stopping
+any real per-interface instance in the process. `chmod -x` on the script
+itself, not just masking its target, is the actual fix:
+
+```sh
+sudo chmod -x /usr/lib/NetworkManager/dispatcher.d/50-clatd
+```
+
+### The missing outbound MMS route - resolved 2026-07-15
+
+Even with all of the above healthy, curl to any MMSC backend address
+timed out completely, and neither `ccmni1` nor `ccmni2`'s kernel TX
+counters moved when `clat-mms` itself clearly received the translated
+packets from `tayga`. clatd's own `route-table` option (per its man page)
+only ever holds the *return* route - PLAT-prefix traffic addressed back to
+the CLAT - it has no equivalent for the outbound direction. With the
+default `clat-v6-addr=shared`, that's fine: the CLAT just borrows whatever
+route the host OS already has toward the PLAT. But the MMS instance uses
+an *explicit* `clat-v6-addr` (see "Getting two clatd instances to coexist"
+above, collision #2) to avoid an address-selection collision with the
+cellular instance - and explicit-address mode has no route of its own. The
+MMS bearer never owns the system default route either
+(`v4-defaultroute-enable=0`), so ordinary destination-based routing fell
+through to the cellular instance's default route via `ccmni2` instead -
+which the carrier's ingress filtering then silently dropped, since the
+packet's source address didn't belong to that bearer.
+
+Fixed in `clatd-percif-handler` (`ensure_mms_outbound_route()`): installs
+a `default` route via the MMS interface in the same dedicated route table
+already used for the return path, plus a `from <clat-v6-addr> lookup
+<table>` policy rule so only packets actually sourced from the MMS CLAT's
+own address are affected - general system routing is untouched. Verified
+live: `ccmni1`'s TX counters now move on every send attempt, confirming
+packets actually leave via the right bearer.
+
+### `routectld`'s hardcoded `clat` fallback - resolved 2026-07-15
+
+A second, independent bug, this time in `mmsd` itself (not this repo's
+code): `routectld` (see "Confirmed and patched: `mmsd`'s own MMS-context
+routing" below) falls back to routing IPv4-destination traffic via a NAT64
+translator device when the MMS bearer has no IPv4 address of its own -
+but it looked up a device literally named `clat`, the *cellular* instance,
+with no awareness that a separate `clat-mms` device now exists
+specifically for this traffic. See
+`patches/0007-mmsd-routectld-prefer-clat-mms-fallback-device.patch` -
+prefers `clat-mms`, falls back to `clat` for setups without the per-bearer
+split. Applied the same way as patch 0006 (`routectld.py` is plain
+Python, no rebuild needed, just restart `routectld.service` and `mmsd`'s
+user service after).
+
+### Current status: local routing confirmed correct, MMSC still unreachable
+
+With every fix above applied, a real send now gets all the way to an
+actual HTTP POST attempt against the MMSC (`mmsd`'s own log shows
+`Sending message to: http://<addr>/mms/wapenc`, no more silent routing
+failures beforehand) and `ccmni1`'s TX counters confirm packets genuinely
+leave via the correct bearer. But across three full send attempts,
+cycling through 10+ different `10.x` MMSC backend addresses each time,
+**every single one timed out with zero response** - not "some backends
+down," a uniform 100% timeout rate. That pattern, after ruling out every
+local routing/config issue found above, points at a carrier-side
+limitation specific to this 5G NR MMS PDN context - possibly this carrier
+only serves MMS over LTE, not NR, which would also explain the original
+report that MMS worked for someone else "using the default T-Mobile APN
+settings" (no indication they were on 5G NR specifically at the time).
+Untested next step: force `TechnologyPreference=lte` and retry a send on
+that RAT specifically before concluding it's unfixable from the client
+side.
+
+One environment-specific gotcha hit while testing over a WireGuard tunnel
+back to a home server for remote access: if the tunnel is configured as a
+full-tunnel default route (`AllowedIPs = 0.0.0.0/0, ::/0`), it captures
+*all* outbound traffic, including `clat-mms`'s translated packets meant
+for the carrier's own private network - confirmed live via `ip -6 route
+get` showing the MMSC's translated destination routed out the WireGuard
+interface instead of `ccmni1`. If the tunnel's own endpoint is unreachable
+at the time, this silently black-holes MMS sends (and looks identical to
+every other symptom in this section) as well as general internet access
+system-wide. Disconnect the VPN before testing MMS, or add a routing
+exception for `clat-mms`-sourced traffic if the tunnel needs to stay up.

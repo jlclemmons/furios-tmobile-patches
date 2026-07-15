@@ -250,6 +250,34 @@ def add_dns64_routes(iface, src_addr):
         run_ip(*args)
 
 
+def ensure_mms_outbound_route(iface, src_addr):
+    """clatd's own `route-table` option (see its man page) only ever holds
+    the *return* route - PLAT-prefix traffic addressed back to the CLAT.
+    It has no equivalent for the outbound direction, and doesn't need one
+    normally: with the default clat-v6-addr=shared, the CLAT just borrows
+    whatever route the host OS already has to the PLAT. Our explicit
+    clat-v6-addr sidesteps the address-collision problem documented in
+    manage_mms's docstring, but pays for it here - explicit-address mode
+    has no route of its own, and the MMS bearer never owns the system
+    default route (v4-defaultroute-enable=0), so ordinary destination-based
+    routing fell through to the cellular instance's default route via
+    ccmni2 instead. Confirmed live 2026-07-15: TAYGA's translated packets
+    left the clat-mms tun device, but neither ccmni1 nor ccmni2's kernel
+    TX counters ever moved - the carrier's ingress filtering silently
+    dropped them for carrying a source address that doesn't belong to
+    ccmni2's bearer. Reusing MMS_ROUTE_TABLE (rather than a third table)
+    is safe: it's already dedicated to this bearer and only ever consulted
+    for packets actually sourced from src_addr, via the rule added below.
+    """
+    run_ip("-6", "route", "replace", "default", "dev", iface, "table", str(MMS_ROUTE_TABLE))
+    existing = subprocess.run(
+        ["ip", "-6", "rule", "show"], capture_output=True, text=True
+    ).stdout
+    wanted = f"from {src_addr} lookup {MMS_ROUTE_TABLE}"
+    if not any(wanted in line for line in existing.splitlines()):
+        run_ip("-6", "rule", "add", "from", src_addr, "lookup", str(MMS_ROUTE_TABLE))
+
+
 def manage_mms(systemd, mms_iface):
     """Give the MMS APN context its own clatd instance, entirely separate
     from the cellular one in manage_cellular() below - see the repo
@@ -278,12 +306,17 @@ def manage_mms(systemd, mms_iface):
     """
     unit = f"clatd@{mms_iface}.service"
     if systemd.is_active(unit):
-        # Already up and healthy - nothing to do. Without this check, the
-        # poll timer would restart an already-healthy instance every poll
-        # interval for as long as a send is in flight, which can be
-        # minutes (the MMSC's own retry storm has been observed live to
-        # run for 3+ minutes across 10+ backend addresses).
+        # Already up and healthy - nothing to do but keep the
+        # carrier-private route and outbound policy route/rule in place.
+        # Without the is_active check itself, the poll timer would restart
+        # an already-healthy instance every poll interval for as long as a
+        # send is in flight, which can be minutes (the MMSC's own retry
+        # storm has been observed live to run for 3+ minutes across 10+
+        # backend addresses).
         run_ip("route", "replace", MMS_PRIVATE_RANGE, "dev", MMS_CLAT_DEV)
+        src_addr = ipv6_global_addr(mms_iface)
+        if src_addr:
+            ensure_mms_outbound_route(mms_iface, src_addr)
         return
 
     src_addr = wait_for_addr(mms_iface)
@@ -299,6 +332,7 @@ def manage_mms(systemd, mms_iface):
         route_table=MMS_ROUTE_TABLE,
     )
     add_dns64_routes(mms_iface, src_addr)
+    ensure_mms_outbound_route(mms_iface, src_addr)
     systemd.restart(unit)
 
     # Just wait for the instance to come up, then point the
