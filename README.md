@@ -946,10 +946,9 @@ the only instance on the system, one collision at a time:
    a single instance, but the second one competing for the same default
    route (same metric) is both wrong (general internet should stay on the
    main bearer) and fails outright (`RTNETLINK answers: File exists`).
-   Set `v4-defaultroute-enable=0` on the second instance, and route only
-   the carrier's private space (`10.0.0.0/8` - the MMSC round-robins
-   across many addresses within it, no reason to expect that's exhaustive
-   or stable) at it directly instead of trying to become *the* default.
+   Set `v4-defaultroute-enable=0` on the second instance instead of trying
+   to become *the* default - see the correction below on how its traffic
+   actually gets routed instead.
 4. **`route-table`.** Both instances default to the same table (`0xc1a7`),
    which collides at the `ip -6 rule add` step clatd does internally
    (hardcoded `prio 0`, not configurable - the route-table override is the
@@ -961,7 +960,21 @@ the only instance on the system, one collision at a time:
 With all four given unique values, the second instance starts cleanly and
 stays up - confirmed live, repeatedly, including a full successful
 bootstrap (`tayga` up, correct NAT64 prefix, correct proxy-ND address, no
-collisions) with proper routing scoped to just the carrier-private range.
+collisions).
+
+**Correction (per review feedback from Bardia):** this section originally
+had `clatd-percif-handler` install a static route for a hardcoded
+`10.0.0.0/8` (this carrier's own private range) pointing at `clat-mms`, so
+that *something* would route traffic there once the instance started. That
+baked in an assumption specific to this one carrier's address layout, which
+wouldn't hold for others. It's also unnecessary: once `routectld` invokes
+`clatd-percif-handler --mms-only` synchronously before every real send/receive
+(see "Event-driven instead of polling" below) and adds its own host route
+for the exact MMSC destination address at that point, nothing ever needed
+the blanket route to already exist - by the time any traffic actually flows,
+the precise on-demand route is already in place. Removed the static route
+entirely rather than just parameterizing the range, since correctness
+doesn't depend on knowing any carrier's address space in advance at all.
 
 ### Extending the dispatcher for a second interface
 
@@ -1030,7 +1043,12 @@ sudo /usr/libexec/clatd-percif-handler --mms-only
 # distinct table) once the MMS bearer is active:
 systemctl status clatd@<mms-iface>.service
 ip -6 rule show   # should show two rules, different "table" values
-ip route show table main | grep 10.0.0.0/8   # via clat-mms specifically
+
+# Host route to the actual MMSC address, added by routectld on demand
+# right before a real send/receive - only present during an in-flight
+# attempt, not pre-installed (see the note below on why there's no
+# static blanket route to a private range any more):
+ip route show table main | grep clat-mms
 ```
 
 Verified 2026-07-15: the second instance boots cleanly and correctly

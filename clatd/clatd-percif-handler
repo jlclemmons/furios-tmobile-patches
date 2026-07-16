@@ -70,12 +70,6 @@ SYSTEMD_UNIT_IFACE = "org.freedesktop.systemd1.Unit"
 MMS_CLAT_DEV = "clat-mms"
 MMS_CLAT_V4_ADDR = "192.0.0.2"
 MMS_ROUTE_TABLE = 49576
-# The carrier's own private address space, reached only via the MMS
-# context - not a general default route (v4-defaultroute-enable=0 in
-# manage_mms below). 10.0.0.0/8 rather than the exact addresses seen so
-# far, since the MMSC round-robins across many backend addresses within it
-# and there's no reason to expect that list is exhaustive or stable.
-MMS_PRIVATE_RANGE = "10.0.0.0/8"
 
 CLATD_UNIT_RE = re.compile(r"^clatd@(.*)\.service$")
 IP6_RULE_RE = re.compile(r"from (\S+) to (\S+) fwmark")
@@ -317,24 +311,29 @@ def manage_mms(systemd, mms_iface, dns64_servers):
     mmsd's own HTTP client can just use that address directly. Skip
     entirely (and tear down any leftover instance, e.g. from a bearer
     that used to be IPv6-only) rather than run an unnecessary translator.
+
+    This function does not install any route for the carrier's private
+    address space itself - routectld (mmsd's own routing helper) adds a
+    host route for each actual MMSC destination address on demand, right
+    before every real send/receive attempt, and invokes this script first
+    to make sure the device it routes through is up. A route covering
+    some assumed range in advance would only bake in one carrier's address
+    layout and isn't needed for correctness.
     """
     unit = f"clatd@{mms_iface}.service"
 
     if ipv4_global_addr(mms_iface):
         if systemd.is_active(unit):
             systemd.stop(unit)
-        run_ip("route", "del", MMS_PRIVATE_RANGE, "dev", MMS_CLAT_DEV)
         return
 
     if systemd.is_active(unit):
-        # Already up and healthy - nothing to do but keep the
-        # carrier-private route and outbound policy route/rule in place.
-        # Without the is_active check itself, the poll timer would restart
-        # an already-healthy instance every poll interval for as long as a
-        # send is in flight, which can be minutes (the MMSC's own retry
-        # storm has been observed to run for several minutes across many
-        # backend addresses).
-        run_ip("route", "replace", MMS_PRIVATE_RANGE, "dev", MMS_CLAT_DEV)
+        # Already up and healthy - nothing to do but keep the outbound
+        # policy route/rule in place. Without the is_active check itself,
+        # the poll timer would restart an already-healthy instance every
+        # poll interval for as long as a send is in flight, which can be
+        # minutes (the MMSC's own retry storm has been observed to run for
+        # several minutes across many backend addresses).
         src_addr = ipv6_global_addr(mms_iface)
         if src_addr:
             ensure_mms_outbound_route(mms_iface, src_addr)
@@ -356,14 +355,6 @@ def manage_mms(systemd, mms_iface, dns64_servers):
     add_dns64_routes(mms_iface, src_addr, dns64_servers)
     ensure_mms_outbound_route(mms_iface, src_addr)
     systemd.restart(unit)
-
-    # Just wait for the instance to come up, then point the
-    # carrier-private range at it.
-    for _ in range(10):
-        time.sleep(1)
-        if systemd.is_active(unit):
-            run_ip("route", "replace", MMS_PRIVATE_RANGE, "dev", MMS_CLAT_DEV)
-            break
 
 
 def manage_cellular(iface, systemd, dns64_servers):
