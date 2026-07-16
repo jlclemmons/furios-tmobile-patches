@@ -1,3 +1,11 @@
+> **Notice:** The actual fixes developed here have moved upstream — the `clatd`
+> per-bearer NAT64 work is being carried forward as a standalone fork, and the
+> `ofono2mm`/`ofono`/`ofono-binder-plugin` patches are headed for their
+> respective upstream projects. **Installing directly from this repo is not
+> recommended** — it's kept here as a device-specific debugging log, not a
+> maintained package, and its patches/scripts may conflict with the upstream
+> versions once those land. Use the upstream repos instead.
+
 # FLX1s: fixing mobile data and signal reporting on T-Mobile
 
 Background and findings from debugging why the FuriPhone FLX1s had degraded/dead
