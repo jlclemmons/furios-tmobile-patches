@@ -64,6 +64,48 @@ while poking around the same modem stack.
   deeper RIL-layer problem, not a config issue. Everything on this
   project's side of that boundary is done and proven correct in isolation.
 
+## First-time setup on a fresh FuriOS install
+
+Tested against a genuinely fresh FuriOS install (SSH + usb-tethering + this
+repo's patches via Branchy, nothing else) on 2026-07-16 — data and MMS both
+looked broken ("5G showing, no data" / MMS silently failing) purely because
+of one-time configuration that isn't part of any package. None of this is a
+carrier or patch bug; it's just setup steps nobody had written down before.
+
+1. **Main data connection defaults to IPv4-only.** oFono's `context1`
+   (`Type: internet`) starts with `Protocol: "ip"` on a fresh install. Since
+   5G NR on this carrier is genuinely IPv6-only, an IPv4-only request never
+   gets any address at all — the interface's `ports` never gets a
+   `net`-type entry from `ofono2mm`, and NetworkManager fails outright with
+   `missing data port` / `device could not be readied for configuration`.
+   Fix: in Settings, change the mobile data connection's IP configuration
+   to IPv6 (or dual) — this is the one piece exposed in the UI, since
+   `context1` is NM-managed.
+
+2. **The MMS context defaults to IPv4-only too, with no UI to fix it.**
+   `context2` (`Type: mms`) has the identical problem, but it's oFono-native
+   and invisible to NM/Settings entirely — there's no UI toggle for it. Fix
+   with a direct D-Bus call:
+   ```sh
+   sudo dbus-send --system --print-reply --dest=org.ofono /ril_0/context2 \
+     org.ofono.ConnectionContext.SetProperty string:"Protocol" variant:string:"dual"
+   ```
+
+3. **`mmsd` needs a restart after that change.** A live `SetProperty` on an
+   already-running oFono context isn't picked up by an already-running
+   `mmsd` — its `PushNotification` agent registration and context-monitoring
+   setup only happen at `mmsd` startup. Without a restart, inbound WAP push
+   notifications have nowhere to be delivered even though the context
+   itself is now healthy:
+   ```sh
+   systemctl --user restart mmsd
+   ```
+
+With all three done, a from-scratch install running only the patches from
+Branchy sent and received real MMS end-to-end, confirmed via `mmsd`'s own
+log (`Response status: 200`, `MessageAdded ... Status: received`) — same as
+the device this whole investigation was originally done on.
+
 ## The `ofono2mm` bug
 
 File: `ofono2mm/mm_bearer.py`, method `ofono_context_changed`.
