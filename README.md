@@ -1438,3 +1438,156 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 systemctl --user restart mmsd
 sudo systemctl restart routectld
 ```
+
+## Modem/RIL data-call churn: a likely root cause for the reconnect storms (found 2026-07-20)
+
+Found while testing the `clatd` per-bearer NAT64 work from its own fork (now
+tracked there, see the Notice at the top of this file) against the phone's
+Wi-Fi hotspot feature. The hotspot's AP, WPA2, DHCP and NAT/forwarding rules
+all checked out correctly, but clients got no internet through it. Chasing
+that down surfaced two separate things - one a real local bug worth fixing
+here, one bigger than anything this repo can patch.
+
+### First: CLAT and native IPv4 competing for the same default route
+
+The immediate cause of the hotspot's dead IPv4: this carrier's 5G NR context
+is normally IPv6-only (as documented above), but was occasionally coming up
+with a *native* IPv4 address (via a `dual`-protocol context request) at the
+same time `clatd` was already running and had installed its own IPv4 default
+route. Two live default routes for the same address family, at different
+metrics, meant which one carried a given flow - and therefore whether its
+return traffic came back - depended on route metric rather than on which
+path the network actually recognized as legitimate for that flow. Forwarded/
+NATed traffic (the hotspot's clients) hit this constantly; the phone's own
+traffic hit it more rarely since most of it is native IPv6.
+
+This is exactly what AOSP's `netd`/`ClatdController` structurally prevents:
+Android never runs CLAT on a network that already has validated native IPv4,
+full stop - the two are treated as mutually exclusive per-network, never
+raced against each other. `clatd-bearer-manager` (in the `clatd` fork) now
+does the same thing: it won't start `clatd` for a bearer that already has a
+native IPv4 address, and if native IPv4 shows up mid-watch after `clatd`
+already started, it stops `clatd` rather than let the two default routes
+keep competing. Confirmed live: forcing that exact dual-stack race
+(`ccmni1` with both a native `28.30.217.30` address and a running
+`clatd@ccmni1`) and re-running the manager tore down `clatd` and its
+competing default route immediately, leaving the single native path
+working cleanly.
+
+Also tried, as a more structural fix: setting the internet context's oFono
+`Protocol` property from `dual` to `ipv6` directly (matching what Android
+itself requests on this carrier - T-Mobile's core network is IPv6-only
+network-wide, and 464XLAT/CLAT is *why* it exists; Android has requested
+IPv6-only on T-Mobile's default APN since 4.3 specifically so the carrier
+never hands out a native IPv4 address to race against). This worked for
+that one activation (no native IPv4 came up, single clean CLAT path) but
+NetworkManager reasserts `dual` from its own stored connection profile on
+the next reactivation - so as a persistence mechanism this needs to happen
+in the NM connection profile or oFono provisioning config, not as a live
+D-Bus property poke. Not done yet; the `clatd-bearer-manager` mutual-
+exclusivity fix above is the one that's actually persistent right now.
+
+### Second, and bigger: the underlying data call itself won't hold
+
+Even with the above fixed, the phone kept losing general data entirely -
+not a CLAT-specific symptom, everything (native IPv6 included) would go
+dead for stretches. A reboot didn't fix it; an airplane-mode toggle
+(`org.ofono.Modem SetProperty Online false` then `true`) sometimes helped
+for a while and sometimes didn't. Passive observation (`journalctl -f -u
+ofono`, no intervention) over several unattended minutes showed the
+"reconnect storm" symptom this file already documents above (Making the
+routing fixes persist / `clatd-percif-handler` concurrency section) still
+happening, well after that fix landed:
+
+```
+Clearing active context
+Activating context: 1
+setting up data call
+Clearing active context
+Activating context: 1
+setting up data call
+```
+
+...repeating every 1-3 seconds, continuously, for minutes at a stretch, with
+no `Deactivating context` (a real, intentional teardown) in sight - just
+`Clearing` immediately followed by re-`Activating`.
+
+Patch `0004` (`ofono2mm-fix-reconnect-storm-on-context-active-bounce`,
+already live in the deployed `/usr/lib/ofono2mm/ofono2mm/mm_bearer.py` -
+confirmed by grepping for the `self.disconnecting` guard it adds) fixes a
+*different* bug with the same-sounding name: `ofono2mm`'s own deliberate
+`Active=False→True` bounce (e.g. to change `Protocol`, same as the live
+D-Bus test above) being misread by its own unexpected-drop check and
+racing a spurious reconnect against itself. That's confirmed fixed and
+isn't what's causing this - the churn above happens with nothing on the
+oFono2mm/NetworkManager side deliberately touching `Active` at all.
+
+Root-caused it a layer deeper with full binder-plugin debug logging
+(`ofonod --debug=*`, via a temporary `/etc/systemd/system/ofono.service.d/`
+override - reverted after capturing, this isn't left enabled):
+
+```
+slot1 < [00000090] 146 setupDataCall_1_4
+src/binder_data.c:binder_data_call_new_1_4() [status=0,retry=-1,cid=15102,
+  active=2,type=1,ifname=ccmni2,...]
+slot1 > [00000090] 155 setupDataCallResponse_1_4
+src/binder_data.c:binder_data_call_setup_cb() slot1 new data call
+
+  [~4 seconds later, unprompted]
+
+slot1 > 58 dataCallListChanged_1_4
+src/binder_data.c:binder_data_call_new_1_4() [status=6695,retry=-1,
+  cid=15102,active=0,type=1,ifname=ccmni2,...]
+src/binder_gprs_context.c:binder_gprs_context_set_disconnected() slot1
+  ofono context 2 deactivated
+Clearing active context
+Activating context: 1    # (or 2 - both contexts observed hitting this independently)
+```
+
+Every cycle has the same shape: `setupDataCall_1_4` succeeds cleanly
+(`status=0`), the call goes active, and a few seconds later the *modem*
+sends an unsolicited `dataCallListChanged_1_4` reporting that same call
+dead with `status=6695` - nothing on the Linux side asked for it to go
+away. `6695` isn't a documented AOSP `RadioError`/`DataCallFailCause`
+value (those top out in the low hundreds plus a narrow reserved
+OEM-extension range); it lands outside all of that, in vendor-proprietary
+territory MediaTek doesn't publish. Whichever client owns the context at
+the time (oFono/NetworkManager for the internet APN, `mmsd` for MMS - both
+independently observed hitting this) reacts by immediately requesting a
+new data call, no backoff, so one radio-side hiccup becomes a permanent
+1-3s failure loop instead of a single blip.
+
+This is likely the actual trigger behind the reconnect-storm episode
+already documented above, not a new independent problem. That section
+diagnosed and fixed the *amplification* - concurrent `clatd-percif-handler`
+instances racing each other's `ip -6 rule` setup during rapid interface
+churn - but never identified what was making the interface churn rapidly
+in the first place. An undocumented modem-side data call death every few
+seconds, met with an immediate no-backoff reconnect, is exactly the kind
+of event that would produce that churn.
+
+Corroborating (not conclusive) evidence that this modem firmware
+(`MOLY.NR15.R3.MP.V189`) has genuine exception-handling fragility at this
+layer: [CVE-2025-20753](https://www.sentinelone.com/vulnerability-database/cve-2025-20753/),
+a DoS in the MediaTek NR15 modem from an uncaught exception triggerable by
+network-side conditions. Different specific mechanism, same firmware
+family, same general class of problem (baseband dying/dropping state under
+normal-looking network conditions, not intentional local action). Public
+reports from other FLX1/FLX1s owners describe the same class of symptom
+(5G data instability specifically in the US, unexplained), with no
+indication FuriLabs has root-caused it yet.
+
+**Status: unresolved, not fixable from here.** `status=6695` is opaque
+without MediaTek's internal cause-code tables; the actual failure lives in
+the closed-source vendor RIL binary in the Android LXC container, below
+anything `ofono`, `ofono2mm`, `ofono-binder-plugin`, or `clatd` can see or
+control. Realistic paths forward: report this trace upstream (FuriLabs
+issue tracker - this level of detail, an actual decoded fail cause with
+timing, is more than the existing public reports have); check whether a
+newer modem firmware build exists (none found in the FuriOS changelog as
+of 14.0.3 - the documented fixes there are all oFono/software-side, no
+baseband revision mentioned); and in the meantime, add client-side backoff
+(oFono core and/or `ofono2mm`'s reconnect logic) so a single modem hiccup
+stops turning into a sustained storm even though the underlying cause
+stays unfixed. None of the mitigation work has been started yet - this
+section is the trace and the diagnosis, not a patch.
