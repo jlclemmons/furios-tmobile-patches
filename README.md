@@ -1863,11 +1863,12 @@ tonight (the clatd-gsm routing fix, the CLAT/native-IPv4 exclusivity fix)
 are sufficient on their own if this bug's real-world frequency turns out
 to be lower than tonight's heavily-instrumented session made it look.
 
-## RESOLVED: the vendor RIL formats IPv6 addresses wrongly for `AT+EIF`
+## The vendor RIL formats IPv6 addresses wrongly for `AT+EIF` (real bug, NOT the churn)
 
-The churn traced through the whole section above - and the `status=6695`,
-`AT+EIF ... ret = 8` and "NM races the RIL" theories that came out of it - has a
-single cause, and it is neither NetworkManager nor anything else on the host.
+**Correction.** An earlier version of this section claimed this bug was the
+cause of the churn and cited a 98.9% uptime figure. Both were wrong - see
+"What this does not explain" below. The formatting bug is real and the patch
+fixes it, but the churn is a separate, still-open problem.
 
 **`mtkfusionrild` registers each data call's IPv6 address with the modem as 16
 colon-separated hex bytes. `MOLY.NR15.R3.MP.V189` rejects that form and requires
@@ -1971,32 +1972,66 @@ reboot. Stock sha256 `4902322dbe639878...`, patched `42369d2ca10eaa3e...`.
 ### Verifying it worked
 
 ```sh
-# Atapi only logs failures, so these should now return nothing:
+# Atapi only logs failures, so these should return nothing once patched:
 sudo lxc-attach -n android -- /system/bin/logcat -b radio -d | grep 'EIF.*ipadd'
-
-# and the address should stop changing:
-watch -n5 'ip -6 addr show | grep "scope global"'
 ```
 
-30 minutes unattended, sampled every 10s with a real TCP probe:
+`AT+EIF ipadd` failures go from ~100% to zero. That part is confirmed.
 
-| | stock | patched |
-|---|---|---|
-| uptime | 75-79% | **98.9%** |
-| distinct /64s | 53-71 per 26 min | **1 per 30 min** |
-| longest unbroken run | 120-510s | **1770s** (the whole window) |
-| context drops | 31-35 per 90s | **1 per 30 min** |
-| `AT+EIF ipadd` failures | 100% | **0** |
+### What this does not explain
 
-Native IPv6 5/5 HTTP 200, IPv4 via CLAT 5/5 HTTP 301. Prefix stability now
-matches an Android phone on the same SIM and tower.
+**The patch does not fix the data instability.** Two independent tests:
 
-**Still open**: two other `AT+EIF` subcommands continue to fail with `ret = 8` -
-`"ra","no_ra_initial"` and `"ifst","down"`. Neither carries an address, so this
-patch cannot affect them, and they may account for the one residual drop.
+- The shim above achieved 18 successful registrations in 90 seconds with churn
+  unchanged (31 drops/90s against 35 without).
+- With the patch reverted, a data call whose `ipadd` failed **held for a full
+  10 minutes with zero teardowns**.
 
-Binary-patching a vendor blob is a workaround; MediaTek should fix the RIL. But
-it is deployable through packaging FuriLabs already owns.
+So the modem tolerates the failed registration. The bug is worth fixing on its
+own merits - it is plainly wrong and it floods the radio log - but it is not
+the stability problem.
+
+An earlier draft credited it with taking uptime from 75-79% to 98.9%. That
+comparison was invalid: deploying the patch requires a reboot, and the
+connection is stable for a while after *any* reboot. See "the churn degrades
+with uptime" below.
+
+### The churn: modem kills healthy calls unsolicited, and it degrades with uptime
+
+A 10-minute binder capture (`ofonod -d '*'`, watchdog paused, 120s settle so the
+ofono restart is outside the sample):
+
+```
+host->RIL  setupDataCall       : 163
+host->RIL  deactivateDataCall  :   0      <- oFono never asks, not once
+RIL->host  dataCallListChanged : 325
+status=6695                    : 322      <- matches the teardown count exactly
+```
+
+Every teardown is the RIL reporting, unsolicited, that a call it just set up
+successfully is dead:
+
+```
+dataCallListChanged_1_4
+  status=6695, cid=50800, active=0, ifname=ccmni0
+  Clearing active context / Activating context: 1
+slot1 < setupDataCall_1_4
+  status=0, cid=50902, active=2, ifname=ccmni2      <- new call is fine
+```
+
+And it tracks uptime rather than anything we control:
+
+| | teardowns / 600s |
+|---|---|
+| ~3-13 min after reboot | **0** |
+| ~2.5 h uptime | **139** (one every 4.3s) |
+
+Both on the same device and carrier within ~30 minutes of each other. Something
+accumulates - cids climb monotonically, `ccmni` names rotate across ~20
+interfaces, and neither has been investigated. This is the open problem.
+
+**Never compare two windows separated by a reboot.** That mistake is what
+produced the retracted 98.9% claim.
 
 ### How the carrier was ruled out
 
