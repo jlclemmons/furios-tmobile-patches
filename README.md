@@ -1577,17 +1577,159 @@ reports from other FLX1/FLX1s owners describe the same class of symptom
 (5G data instability specifically in the US, unexplained), with no
 indication FuriLabs has root-caused it yet.
 
-**Status: unresolved, not fixable from here.** `status=6695` is opaque
-without MediaTek's internal cause-code tables; the actual failure lives in
-the closed-source vendor RIL binary in the Android LXC container, below
-anything `ofono`, `ofono2mm`, `ofono-binder-plugin`, or `clatd` can see or
-control. Realistic paths forward: report this trace upstream (FuriLabs
-issue tracker - this level of detail, an actual decoded fail cause with
-timing, is more than the existing public reports have); check whether a
-newer modem firmware build exists (none found in the FuriOS changelog as
-of 14.0.3 - the documented fixes there are all oFono/software-side, no
-baseband revision mentioned); and in the meantime, add client-side backoff
-(oFono core and/or `ofono2mm`'s reconnect logic) so a single modem hiccup
-stops turning into a sustained storm even though the underlying cause
-stays unfixed. None of the mitigation work has been started yet - this
-section is the trace and the diagnosis, not a patch.
+**Status at this point: looked unresolved from the oFono side alone** -
+`status=6695` is opaque without MediaTek's internal cause-code tables, and
+from outside the container that's all there was to go on. See the reframe
+immediately below, though - the vendor RIL's own logs turned out to say a
+lot more than the binder-level trace did.
+
+### REFRAME - this is very likely FuriOS's own container/network bridging, not vendor firmware
+
+The `status=6695` framing above raised an obvious question: T-Mobile's
+IPv6-only-plus-464XLAT network has been Android's default posture on this
+carrier since 4.3, over a decade of real-world use on all kinds of
+MediaTek-based Android phones. If this were a genuine baseband defect,
+real T-Mobile Android customers on similar-generation MediaTek silicon
+would be hitting it too - and there's no sign of that anywhere. That
+pushes the likely cause up a layer, into something specific to how FuriOS
+runs this modem rather than the modem itself.
+
+The Android container hosting `mtkfusionrild` (the vendor RIL) turned out
+to still be running and reachable (`sudo lxc-attach -n android -- ...`),
+with a live `logd` and a dedicated `radio` log buffer holding real history
+- including the exact time windows already captured from the oFono side
+above (the container logs in UTC, the host in EDT/local time; +4h to
+convert between the timestamps below and the ones above). Pulling
+`logcat -b radio -d` and lining it up with the known `status=6695`
+timestamps (`23:33:04`-`23:33:17` UTC = `19:33:04`-`19:33:17` EDT above)
+shows the vendor RIL's own account of exactly the same events:
+
+```
+D NetUtils: failed to remove default route for ccmni2: No such process
+E Atapi   : Can't execute the at command, ret = 8, cmd = (AT+EIF=15102, "ipadd", 2, "26:07:FB:90:9B:61:D4:F2:F4:77:79:54:43:47:96:8D/64", 0)
+E Atapi   : Can't execute the at command, ret = 8, cmd = (AT+EIF=15102, "ipadd", 2, "26:07:FB:90:9B:61:D4:F2:F4:77:79:54:43:47:96:8D/64", 0)
+
+  [~4s later]
+
+E Atapi   : Can't execute the at command, ret = 8, cmd = (AT+EIF=15102, "ifst", "down", 0)
+```
+
+This isn't a one-off next to the mystery `6695` code - it's the dominant
+signature in the whole buffer. Of 644 total `ret = ` occurrences in the
+captured radio buffer, 643 are this exact `ret = 8` on an `AT+EIF ipadd`
+call, and it shows up on every single data-call cycle checked, across both
+the `status=6695` window and the earlier, independently-observed sustained
+churn window (`23:26`-`23:28` UTC), on both the internet and MMS contexts,
+across dozens of different call IDs as they climb (`5401`, `5502`, `5601`
+... `15102`, `15203`, `15302`...).
+
+**Working theory:** `mtkfusionrild` is trying to do its own internal
+bookkeeping after a call comes up - pushing the assigned address to the
+modem via `AT+EIF ipadd`, and separately trying to manage that interface's
+default route itself via its own `NetUtils` helper (note: `lxc-info -n
+android` shows the container has the exact same IPs as the host - `clat`'s
+`192.0.0.1`/`192.0.0.2`, the hotspot's `10.42.0.1`, the USB link's
+`10.15.19.82` - so this isn't a network-namespace-isolation wall, the
+container shares the host's netns). On a real, non-containerized Android
+device, the RIL is the *only* thing managing that interface's routing, so
+this bookkeeping always succeeds. Here, `clatd-bearer-manager`/oFono/
+NetworkManager are *also* independently adding and removing routes on
+these same interfaces from the host side, uncoordinated with whatever the
+RIL's own internal state thinks the routing table looks like. The
+`NetUtils: ... No such process` line is consistent with that: `ESRCH`
+("No such process") is the same errno the kernel's route netlink code
+returns for "the route you're trying to delete doesn't currently exist" -
+i.e. the RIL going to clean up a route it thinks it owns and finding it
+already gone, changed, or never in the state it expected, because
+something else already touched it. The RIL apparently treats repeated
+failure of this internal bookkeeping as reason enough to tear the call
+down and start over with a fresh call ID - which then fails the exact same
+way, forever, since the actual cause (two independent, uncoordinated route
+managers on the same interfaces) never goes away.
+
+If this holds up, it reframes the whole thing from "wait on MediaTek" to
+"FuriOS-fixable": the fix would live in how the container's vendor-RIL
+network bookkeeping is reconciled with (or kept out of the way of) the
+host-side oFono/NetworkManager/`clatd-bearer-manager` route management -
+not in baseband firmware nobody but MediaTek can touch.
+
+**Isolation test 1 - `clatd-bearer-manager` alone: ruled out.** Disabled
+the dispatcher (`chmod -x /usr/lib/NetworkManager/dispatcher.d/50-clat-
+bearer-manager`) so nothing of ours touched routes at all, then forced a
+clean `Active` bounce on the context. It still churned exactly the same
+way - `Active` flapping, interface bouncing between `ccmni2`/`ccmni3`, and
+the isolated `logcat -b radio` capture over that window still showed 43
+more `ret = 8` failures and 29 more `NetUtils ... No such process` errors.
+Our own script isn't the (sole) other party in the race.
+
+**Isolation test 2 - NetworkManager itself: confirmed.** `nmcli device set
+/ril_0 managed no` doesn't actually detach an already-connected device at
+runtime on this NM version (state stayed `connecting`, kept managing it
+regardless) - real isolation needed a scoped drop-in and a full restart:
+
+```
+# /etc/NetworkManager/conf.d/99-unmanage-gsm.conf
+[keyfile]
+unmanaged-devices=type:gsm
+```
+
+(`type:gsm` matches only this one modem device - confirmed WiFi, the USB
+tethering link, and everything else stayed fully managed and connected
+through the `systemctl restart NetworkManager` this requires.) With `/ril_0`
+fully unmanaged and `clatd-bearer-manager` back enabled, forced the context
+active directly over D-Bus (bypassing NM, which is no longer involved at
+all) and watched for 32s straight: **`Active: true`, same interface
+(`ccmni2`), zero churn, for the entire window** - the longest unbroken
+stretch of stability seen all night. The `logcat -b radio` capture for that
+same window shows the `AT+EIF ipadd`/`ifst down` failure loop is
+essentially gone: one stray leftover `ret = 8` right at the moment of
+activation (a different subcommand, `"ra","no_ra_initial"`, not `ipadd` -
+almost certainly residue from state predating the isolation, not a new
+occurrence of the loop) and nothing after. Race theory confirmed.
+
+**But this isn't a free fix - NM does two jobs, and unmanaging it kills
+both.** Along with whatever's racing the RIL, NM is also the thing that
+actually applies oFono's reported bearer config to the kernel: the
+interface's IP address, its default route, and the resolver config in
+`/etc/resolv.conf`. `clatd-bearer-manager` never needed to do any of that
+itself - it only ever added the *NAT64-specific* routes on top of an
+interface NM had already brought up. With NM unmanaging the device, none
+of that base configuration happens at all: `ccmni2` came up with no global
+address, no default route, and no DNS. Manually replicating oFono's
+reported IPv6 address/route by hand (once, not racing anything) proved the
+underlying connection really is both stable *and* usable when nothing's
+stepping on it: real native IPv6 worked end-to-end - `curl` to an IP
+literal got a real `301`, `ping -6` to `2606:4700:4700::1111` got real
+replies at 44-65ms, sustained. That's the first unambiguous, fully-working,
+stable data connection of the whole night. (IPv4 via CLAT was still dead
+even in this state - `ping -4 1.1.1.1` still 100% loss - which looks like
+the separate, already-noted CLAT-translator issue from earlier in this
+file, not this bug; not chased further tonight.) DNS needs its own
+replacement too, since systemd-resolved had nothing to point at with NM
+out of the picture (`Could not resolve host` on every hostname lookup
+until testing switched to IP literals).
+
+Cleaned up after: removed the manual address/route, deleted the
+`99-unmanage-gsm.conf` override, restarted `NetworkManager`, confirmed
+`/ril_0` came back to normal managed state. This was a scoped experiment,
+not a deployed change - the phone is back to its normal (churny)
+configuration.
+
+**Status: root cause confirmed, real fix is now well-scoped.** Something
+in NetworkManager's own GSM device management races the vendor RIL's
+internal `AT+EIF` bookkeeping and is the dominant cause of the context
+churn chased through this whole section - confirmed by directly removing
+it and watching the churn stop. The practical fix isn't "unmanage the GSM
+device" as-is, since that also removes the real IP/route/DNS
+configuration NM was providing correctly. Two realistic shapes for an
+actual fix: (a) find the *specific* NM action that's racing the RIL (a
+narrower target than "all of NM's GSM handling") and stop only that, or
+(b) keep the device unmanaged permanently and extend `clatd-bearer-manager`
+to take over full base bearer configuration (address/route/DNS) as well as
+the NAT64-specific pieces it already owns - a real scope increase for that
+tool, but everything needed to do it (oFono's reported `Settings`/
+`IPv6.Settings`) is already being read from the same D-Bus properties it
+already queries. Either way, this is now something fixable in FuriOS's own
+stack, not a vendor-firmware dead end - worth reporting upstream with this
+trace regardless, given FuriLabs' limited US-based resourcing for
+carrier-specific issues like this one.
