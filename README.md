@@ -1733,3 +1733,132 @@ already queries. Either way, this is now something fixable in FuriOS's own
 stack, not a vendor-firmware dead end - worth reporting upstream with this
 trace regardless, given FuriLabs' limited US-based resourcing for
 carrier-specific issues like this one.
+
+### Following up option (b): extended `clatd-bearer-manager`, then found why it's not deployable as-is
+
+Implemented (b) from above in the `clatd` fork: `clatd-bearer-manager` now
+reads the full `Settings`/`IPv6.Settings` oFono already negotiated (not
+just `Interface`/DNS servers) and applies the address, default route, and
+resolver config itself (`ip addr replace`, `ip route replace`, `resolvectl
+dns`/`domain`), for both the cellular and MMS bearers.
+
+First deployment (address/route/DNS applied unconditionally on every
+invocation) didn't help - churn continued unchanged, because the
+dispatcher re-runs `clatd-bearer-manager` on *any* interface event
+system-wide, and re-touching already-correct addresses/routes on every
+redundant invocation turned out to race the RIL exactly the way
+NetworkManager did. Added a settle guard: check current kernel/systemd
+state first, skip anything already correct. Verified the guard itself
+works - 5 back-to-back manual runs produced zero clatd restarts and zero
+`AT+EIF`/`NetUtils` activity in the radio log. With the guard in place and
+NetworkManager still fully unmanaging `/ril_0`, a 3-minute unattended
+window showed at most one isolated event, versus 40+ in the original
+baseline - real native IPv6 confirmed working throughout.
+
+**Real-world testing (not the synthetic curl/ping checks used above)
+caught what the isolation testing missed**: with `/ril_0` unmanaged,
+`nmcli general status` showed `connected (local only)` / `limited` /
+`PrimaryConnection: none` - NetworkManager had no idea an internet
+connection existed at all, even though the underlying data path worked
+fine. A Facebook PWA reported no internet outright. NM's connectivity
+state is what Phosh's status indicator, `xdg-desktop-portal`'s
+NetworkMonitor, and `navigator.onLine` for GTK/WebKit-based apps all read
+from - unmanaging the device to stop it fighting the RIL also makes the
+entire OS blind to the connection that fix produces. Not deployable as
+built. Reverted immediately (`unmanaged-devices` override removed, NM
+restarted) to restore real usability; confirmed `PrimaryConnection` and
+`full` connectivity came back correctly. The `clatd-bearer-manager`
+extension (full bearer config + settle guard) itself is harmless and still
+in the fork - with NM back to normal management it's mostly redundant
+(NM already did the job, the guard just confirms and skips) but not
+actively wrong.
+
+### Following up option (a): traced the actual reconnect trigger, patched it, and it didn't work either
+
+`ofono-binder-plugin` has a local build tree already checked out on this
+device (`/home/furios/build/ofono-binder-plugin`, git branch `forky`,
+with existing uncommitted local work and `+local1`/`+local2` package
+history predating tonight - confirms this exact package has already seen
+hands-on debugging before). Reading the real source clarified something
+the `status=6695` framing got slightly wrong: `AT+EIF` is sent by the
+closed-source vendor RIL (`mtkfusionrild`, inside the Android container),
+not by `ofono-binder-plugin` - the plugin only reacts to what the RIL
+reports via `dataCallListChanged_1_4`
+(`binder_gprs_context_call_list_changed()` in `src/binder_gprs_context.c`,
+which calls `binder_gprs_context_set_disconnected()` -> `ofono_error
+("Clearing active context")` unconditionally, no retry, the instant the
+RIL reports the call inactive). There's no `AT+EIF` retry to add at this
+layer - it isn't ours to retry.
+
+The actual *reconnect* decision - what fires immediately after oFono
+reports the drop - lives one layer up, in `ofono2mm`'s
+`MMBearerInterface.ofono_context_changed()` (`mm_bearer.py`): an
+unexpected `Active: False` (not self-inflicted - see patch `0004` above,
+confirmed still a different, already-fixed bug) immediately fires
+`network_manager_set_apn(force=True)`, zero delay. Patched a
+`RECONNECT_BACKOFF_SECONDS = 5` wait in front of that call via a small
+wrapper coroutine (`reconnect_after_backoff()`), preserving the existing
+cancellation semantics (`cancel_reconnect_task()` still cleanly interrupts
+the sleep). Deployed by replacing the installed
+`/usr/lib/ofono2mm/ofono2mm/mm_bearer.py` directly (backed up first) and
+restarting `ModemManager.service`, which runs `ofono2mm` in its place.
+Confirmed live via `ofono2mm -v`: connectivity (`PrimaryConnection`,
+`full`) stayed intact throughout, unlike the NM approach, since this
+never touches NM's own device management at all.
+
+The backoff itself worked exactly as designed - every single drop/
+reconnect cycle showed a clean ~5.0s gap between `Active` going `False`
+and `network_manager_set_apn` firing:
+
+```
+21:14:40.367  Active -> False
+21:14:45.371  network_manager_set_apn: Generating Network Manager connection   (5.004s later)
+21:14:46.381  Active -> True
+21:14:48.246  Active -> False   (only ~2s of uptime)
+21:14:53.249  network_manager_set_apn: Generating Network Manager connection   (5.003s later)
+```
+
+**But it didn't fix anything.** 64 drops in the same ~10-minute window
+(vs. 63 reconnects), and the radio log for that exact window still showed
+250 fresh `AT+EIF ipadd`/`ret = 8` failures - the same signature,
+happening just as often. The connection sometimes stayed up only ~2
+seconds after a backoff-paced reconnect before dropping again. That's a
+real, informative negative result: if "retried too soon, landed in the
+RIL's leftover bookkeeping window" were the actual mechanism, spacing
+reconnects 5 full seconds apart should have avoided it. It didn't - the
+failure recurs on essentially *every* fresh call setup, not selectively on
+ones that follow too closely behind a previous failure. The "instant
+retry races the RIL" theory this fix was built on is likely wrong, or at
+best a minor contributing factor rather than the main one.
+
+This also means the earlier NetworkManager-unmanaged test's apparent
+success (32s, then 3 minutes, both clean) needs to be held more loosely
+than it was at the time. Tonight also produced a 10+ minute fully quiet
+stretch under completely normal, unmodified NM management, with nothing
+touched - so a clean multi-minute window on its own isn't strong evidence
+of anything specific being fixed; this connection appears to have
+genuinely variable, possibly stochastic periods of stability regardless of
+what's managing it.
+
+Reverted cleanly: `mm_bearer.py` restored from backup, verbose-logging
+override removed, `ModemManager.service` restarted fresh. Connectivity
+went back to fluctuating between `full` and `limited` on its own shortly
+after - consistent with genuine unmodified baseline behavior, not
+anything tonight's testing had been suppressing.
+
+**Status: back to open, with two hypotheses now ruled out by direct
+evidence rather than assumption.** What's left standing from tonight:
+the diagnostic trace itself (the decoded `AT+EIF`/`status=6695` binder-
+level correlation) - still real, still reproducible, still worth reporting
+upstream. What's ruled out: external route/address churn as the sole
+cause (disproven by the backoff test continuing to show identical
+`AT+EIF` failures with proper spacing) and "manage it ourselves instead of
+NM" as a viable fix (works but breaks connectivity awareness, a worse
+trade than the original bug). Genuinely open questions for next time:
+whether `AT+EIF ipadd` failing is itself the proximate cause of the
+teardown or just a symptom logged alongside the real one; whether signal
+conditions/cell handovers correlate with the drop timing better than
+anything software-side does; and whether the two changes that *did* ship
+tonight (the clatd-gsm routing fix, the CLAT/native-IPv4 exclusivity fix)
+are sufficient on their own if this bug's real-world frequency turns out
+to be lower than tonight's heavily-instrumented session made it look.
