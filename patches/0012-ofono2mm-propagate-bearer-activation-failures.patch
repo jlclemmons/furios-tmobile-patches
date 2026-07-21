@@ -1,0 +1,135 @@
+--- a/ofono2mm/mm_bearer.py
++++ b/ofono2mm/mm_bearer.py
+@@ -9,6 +9,16 @@
+ from ofono2mm.utils import async_retryable, save_setting, read_setting
+ from ofono2mm.logging import ofono2mm_print
+ 
++# oFono only replies to Active=True once the data call has actually been set up or has
++# failed. On a modem where setup routinely takes longer than the previous 5s limit, a
++# short timeout turns a still-pending activation into an apparent success.
++ACTIVATE_TIMEOUT_SECONDS = 30.0
++
++# Interface is filled in from oFono's Settings PropertyChanged signal, which can land
++# after the Active=True method reply returns.
++INTERFACE_WAIT_SECONDS = 5.0
++INTERFACE_POLL_SECONDS = 0.1
++
+ class MMBearerInterface(ServiceInterface):
+     def __init__(self, ofono_client, modem_name, ofono_interfaces, mm_modem, verbose=False):
+         super().__init__('org.freedesktop.ModemManager1.Bearer')
+@@ -203,20 +213,39 @@
+         # in case Active never comes back True (e.g. the GPRS retry path).
+         self.disconnecting = True
+         try:
+-            await asyncio.wait_for(ofono_ctx_interface.call_set_property("Active", Variant('b', False)), timeout=5.0)
+-            await ofono_ctx_interface.call_set_property("Protocol", Variant('s', protocol))
+-            await asyncio.wait_for(ofono_ctx_interface.call_set_property("Active", Variant('b', True)), timeout=5.0)
+-        except Exception as e:
+-            if "GPRS" in str(e):
+-                # no signal? wait a litle and try again
+-                ofono2mm_print(f"Failed to set context to active: {e}", self.verbose)
+-                await asyncio.sleep(5)
+-                raise Exception(str(e))
+-        finally:
+-            self.disconnecting = False
++            try:
++                await asyncio.wait_for(ofono_ctx_interface.call_set_property("Active", Variant('b', False)), timeout=5.0)
++                await ofono_ctx_interface.call_set_property("Protocol", Variant('s', protocol))
++                await asyncio.wait_for(ofono_ctx_interface.call_set_property("Active", Variant('b', True)), timeout=ACTIVATE_TIMEOUT_SECONDS)
++            except Exception as e:
++                if "GPRS" in str(e):
++                    # no signal? wait a litle and try again
++                    ofono2mm_print(f"Failed to set context to active: {e}", self.verbose)
++                    await asyncio.sleep(5)
++                else:
++                    ofono2mm_print(f"Failed to activate context: {e!r}", self.verbose)
++                # Every failure has to propagate. Swallowing one lets Simple.Connect() return
++                # a bearer path whose Interface is still empty, which NetworkManager rejects
++                # with "missing data port" and then retries at once, with no backoff.
++                raise
++            finally:
++                self.disconnecting = False
+ 
+-        if self.active_connect >= 1:
+-            self.active_connect -= 1
++            # A bearer with no Interface is not usable by NetworkManager, so treat one that
++            # never arrives as a failed activation rather than a connected bearer.
++            waited = 0.0
++            while not self.props['Interface'].value and waited < INTERFACE_WAIT_SECONDS:
++                await asyncio.sleep(INTERFACE_POLL_SECONDS)
++                waited += INTERFACE_POLL_SECONDS
++
++            if not self.props['Interface'].value:
++                raise Exception(f"oFono context {self.ofono_ctx} reported no interface after activation")
++        finally:
++            # Release the request slot on failure too, otherwise one failed activation
++            # leaves active_connect stuck above zero and every later Connect() for this
++            # bearer is skipped.
++            if self.active_connect >= 1:
++                self.active_connect -= 1
+ 
+         # Clear the reconnection task
+         self.reconnect_task = None
+@@ -274,7 +303,7 @@
+                 self.props['Interface'] = value.value['Interface']
+                 self.emit_properties_changed({'Interface': value.value['Interface'].value})
+                 if [value.value['Interface'].value, 2] not in self.mm_modem.props['Ports'].value:
+-                    self.mm_modem.props['Ports'].value.append([value.value['Interface'].value, 2]) # port type AT MM_MODEM_PORT_TYPE_AT
++                    self.mm_modem.props['Ports'].value.append([value.value['Interface'].value, 2]) # port type net MM_MODEM_PORT_TYPE_NET
+                     self.mm_modem.emit_properties_changed({'Ports': self.mm_modem.props['Ports'].value})
+ 
+             # Treat each Settings update as the authoritative current state rather than
+--- a/ofono2mm/mm_modem.py
++++ b/ofono2mm/mm_modem.py
+@@ -116,7 +116,7 @@
+             'Drivers': Variant('as', ['binder']),
+             'Plugin': Variant('s', 'ofono2mm'),
+             'PrimaryPort': Variant('s', self.modem_name),
+-            'Ports': Variant('a(su)', [[self.modem_name, 0]]), # on runtime unknown MM_MODEM_PORT_TYPE_UNKNOWN
++            'Ports': Variant('a(su)', [[self.modem_name, 1]]), # unknown MM_MODEM_PORT_TYPE_UNKNOWN
+             'EquipmentIdentifier': Variant('s', ''),
+             'UnlockRequired': Variant('u', 0), # on runtime unknown MM_MODEM_LOCK_UNKNOWN
+             'UnlockRetries': Variant('a{uu}', {}),
+@@ -538,7 +538,7 @@
+                 if 'Settings' in ctx[1] and 'Interface' in ctx[1]['Settings'].value:
+                     port = [ctx[1]['Settings'].value['Interface'].value, 2]
+                     if port not in self.props['Ports'].value:
+-                        self.props['Ports'].value.append(port) # port type AT MM_MODEM_PORT_TYPE_AT
++                        self.props['Ports'].value.append(port) # port type net MM_MODEM_PORT_TYPE_NET
+                         self.emit_properties_changed({'Ports': self.props['Ports'].value})
+ 
+                 ofono_ctx_interface = self.ofono_client["ofono_context"][ctx[0]]["org.ofono.ConnectionContext"]
+--- a/ofono2mm/mm_modem_simple.py
++++ b/ofono2mm/mm_modem_simple.py
+@@ -147,6 +147,17 @@
+ 
+         self.props['current-bands'] = Variant('au', supported_bands)
+ 
++    def fallback_bearer_path(self):
++        # Bearer/0 always exists, but handing back one that never got an interface makes
++        # NetworkManager fail the activation with "missing data port" and retry at once,
++        # with no backoff. Only fall back to a bearer that is actually usable.
++        path = '/org/freedesktop/ModemManager1/Bearer/0'
++        fallback = self.mm_modem.bearers.get(path)
++        if fallback is None or not fallback.props['Interface'].value:
++            raise Exception("No connected bearer available to fall back to")
++
++        return path
++
+     @method()
+     async def Connect(self, properties: 'a{sv}') -> 'o':
+         ofono2mm_print(f"Connecting with properties {properties}", self.verbose)
+@@ -172,11 +183,10 @@
+                 await self.mm_modem.bearers[bearer].doConnect()
+             else:
+                 ofono2mm_print(f"Failed to create bearer, active connect is {self.mm_modem.bearers[bearer].active_connect}", self.verbose)
+-                # 0 is always available so just fallback to that, whatever
+-                bearer = '/org/freedesktop/ModemManager1/Bearer/0'
++                bearer = self.fallback_bearer_path()
+         except Exception as e:
+             ofono2mm_print(f"Failed to create bearer: {e}", self.verbose)
+-            bearer = '/org/freedesktop/ModemManager1/Bearer/0'
++            bearer = self.fallback_bearer_path()
+ 
+         ofono2mm_print(f"Bearer activated at path {bearer}", self.verbose)
+         return bearer
