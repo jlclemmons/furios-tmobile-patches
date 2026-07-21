@@ -1862,3 +1862,284 @@ anything software-side does; and whether the two changes that *did* ship
 tonight (the clatd-gsm routing fix, the CLAT/native-IPv4 exclusivity fix)
 are sufficient on their own if this bug's real-world frequency turns out
 to be lower than tonight's heavily-instrumented session made it look.
+
+## RESOLVED: the vendor RIL formats IPv6 addresses wrongly for `AT+EIF`
+
+The churn traced through the whole section above - and the `status=6695`,
+`AT+EIF ... ret = 8` and "NM races the RIL" theories that came out of it - has a
+single cause, and it is neither NetworkManager nor anything else on the host.
+
+**`mtkfusionrild` registers each data call's IPv6 address with the modem as 16
+colon-separated hex bytes. `MOLY.NR15.R3.MP.V189` rejects that form and requires
+RFC 4291 notation.** The RIL treats the failure as fatal, tears the call down
+(`AT+EIF ... "ifst","down"`) and builds a new one, which is the PDN rebuild every
+5-20 seconds and the fresh /64 each time.
+
+### Reproduction
+
+oFono's `org.ofono.FuriLabs.AT.SendCommand` reaches the same AT transport the
+RIL uses - probes sent through it show up in the RIL's own `Atapi` log - so the
+RIL's exact command can be replayed with only the formatting changed. Take a
+*live* cid from `logcat -b radio`:
+
+```sh
+dbus-send --system --print-reply --dest=org.ofono /ril_0 \
+  org.ofono.FuriLabs.AT.SendCommand string:'AT+EIF=<cid>, "ipadd", 2, "<addr>", 0
+'
+```
+
+| address argument | result |
+|---|---|
+| `2607:fb91:22e2:81a8:99a:9139:e12:18ef/64` (RFC 4291) | `OK` |
+| `26:07:FB:91:22:E2:81:A8:09:9A:91:39:0E:12:18:EF/64` (what the RIL sends) | `+CME ERROR: 5634` |
+
+Same cid, same address. Reproduced on three independent live cids. Four traps
+worth knowing, each of which produces a convincing false negative:
+
+- The `/64` suffix is required; without it even correct notation returns 5634.
+- **A stale cid returns 5634 for any format.** cids turn over every few seconds,
+  so grab one immediately before testing.
+- A nonexistent cid returns **5636**, distinct from 5634 - the modem accepts the
+  context reference and still refuses the operation.
+- `AT+EIF=?` and `AT+EIF?` return `+CME ERROR: unknown`, but the set form is
+  supported. A nonsense command (`AT+EZZZZQ=1`) also returns "unknown", so that
+  reply does not mean the command is missing.
+
+### Why an out-of-band shim cannot fix it
+
+The obvious workaround - watch the log and re-issue the command correctly on the
+same cid, inside the ~700ms before the RIL gives up - was written and does work:
+18 successful registrations in 90 seconds, with the RIL's second attempt then
+returning 5634 because the address is already registered.
+
+**Churn was unchanged: 31 drops/90s with the shim against 35 without.** The RIL
+decides from its own AT return code, not from modem state. The command itself
+has to succeed, which means patching the RIL.
+
+### The fix
+
+The blob is stripped but keeps 10,136 dynamic symbols plus a `.gnu_debugdata`
+MiniDebugInfo section with 2,033 more, so it disassembles cleanly with
+`aarch64-linux-gnu-objdump`. The formatting is hardcoded in `netagent_io_send`,
+selected only by address family - there is no property or runtime branch:
+
+```c
+if (family == 2)                     // IPv6
+    for (i = 0; i <= 15; i++)
+        snprintf(..., i == 0 ? "%02X" : ":%02X", addr[i]);
+```
+
+`vendor-ril/patch-mtk-ril-eif.py` flips the separator condition so one is emitted
+before *even* indices, pairing the bytes into RFC 4291 full-form. The modem
+accepts that form (verified `OK` on a fresh cid before patching anything):
+
+```
+0x44f668:  cbnz w8, 0x44f6a4  (350001e8)  ->  cbz  w8, 0x44f670     (34000048)
+0x44f66c:  b    0x44f670      (14000001)  ->  tbz  w8, #0, 0x44f6a4 (360001c8)
+```
+
+`0x44f66c` is a redundant branch to the next instruction, so nothing has to be
+relocated and the file size is unchanged. The script verifies the source hash
+and both instruction words before writing, and refuses unrecognized builds.
+
+### Applying it
+
+`/vendor` is already an overlay, and FuriOS ships eight shadowed blobs in it via
+`adaptation-radon-configs`/`furios-quirks-api32`:
+
+```
+lowerdir=/usr/lib/droid-vendor-overlay:/var/lib/lxc/android/rootfs/vendor
+```
+
+So the read-only, verity-backed vendor partition is never touched:
+
+```sh
+# on the device, extract the stock library from the container
+sudo lxc-attach -n android -- cat /vendor/lib64/libmtk-ril.so > /tmp/libmtk-ril.so
+
+python3 vendor-ril/patch-mtk-ril-eif.py /tmp/libmtk-ril.so /tmp/libmtk-ril-patched.so
+sudo install -m644 -o root -g root /tmp/libmtk-ril-patched.so \
+  /usr/lib/droid-vendor-overlay/lib64/libmtk-ril.so
+
+# overlayfs does not pick up lowerdir changes while mounted
+sudo systemd-run --on-active=3 systemctl reboot
+```
+
+Reverting is `sudo rm /usr/lib/droid-vendor-overlay/lib64/libmtk-ril.so` and a
+reboot. Stock sha256 `4902322dbe639878...`, patched `42369d2ca10eaa3e...`.
+
+### Verifying it worked
+
+```sh
+# Atapi only logs failures, so these should now return nothing:
+sudo lxc-attach -n android -- /system/bin/logcat -b radio -d | grep 'EIF.*ipadd'
+
+# and the address should stop changing:
+watch -n5 'ip -6 addr show | grep "scope global"'
+```
+
+30 minutes unattended, sampled every 10s with a real TCP probe:
+
+| | stock | patched |
+|---|---|---|
+| uptime | 75-79% | **98.9%** |
+| distinct /64s | 53-71 per 26 min | **1 per 30 min** |
+| longest unbroken run | 120-510s | **1770s** (the whole window) |
+| context drops | 31-35 per 90s | **1 per 30 min** |
+| `AT+EIF ipadd` failures | 100% | **0** |
+
+Native IPv6 5/5 HTTP 200, IPv4 via CLAT 5/5 HTTP 301. Prefix stability now
+matches an Android phone on the same SIM and tower.
+
+**Still open**: two other `AT+EIF` subcommands continue to fail with `ret = 8` -
+`"ra","no_ra_initial"` and `"ifst","down"`. Neither carries an address, so this
+patch cannot affect them, and they may account for the one residual drop.
+
+Binary-patching a vendor blob is a workaround; MediaTek should fix the RIL. But
+it is deployable through packaging FuriLabs already owns.
+
+### How the carrier was ruled out
+
+A Galaxy S25 Ultra on the same SIM, tower and APN, Wi-Fi disabled so it was
+genuinely on cellular, held **one** prefix across 24 samples over 4 minutes -
+the identical address including the interface identifier - against this device's
+14 in the same window, from the same carrier prefix pool. It runs a Qualcomm RIL
+that never issues `AT+EIF`.
+
+The same comparison also confirmed the CLAT architecture difference: its
+`rmnet_data7` carries `192.0.0.8/27` *and* a global IPv6 on one interface -
+modem-offloaded 464XLAT, no tun device, no forwarding step.
+
+## CLAT: this carrier drops translated packets below hop limit 64
+
+Independent of the above, and the reason IPv4-over-CLAT never worked here.
+
+TAYGA copies the IPv4 TTL into the IPv6 hop limit and decrements on translation,
+so CLAT traffic leaves at 62 for a default TTL of 64 - lower still for anything
+forwarded, such as a hotspot client. This carrier silently drops translated
+packets below hop limit 64. Native traffic is unaffected because the carrier's
+RA advertises `hop limit 255`.
+
+Measured, `curl -4` to 1.1.1.1 through CLAT, 5 probes each:
+
+| hop limit | 60 | 62 | 63 | **64** | **65** | 254 | 255 |
+|---|---|---|---|---|---|---|---|
+| success | 0/5 | 0/5 | 0/5 | **5/5** | **5/5** | 0/5 | ok |
+
+The NAT64 is ~13 hops away (replies arrive at hop limit 51), so 62 reaches it
+comfortably - this is a policy drop, not TTL expiry. It is also scoped to the
+NAT64 path: native IPv6 forced to hop limit 62 succeeded 4/4. `254` fails
+reproducibly and is unexplained; `255` matches what the phone already sends.
+
+The fix normalizes hop limit on egress toward the PLAT prefix, which matters
+because it also covers **forwarded hotspot-client traffic** that arrives already
+decremented - `net.ipv4.ip_default_ttl` would only fix locally-generated packets.
+Verified with a client-traffic proxy (`ip_default_ttl=5`): 5/5 with the rule,
+0/3 without. IPv4 through CLAT went from 0% to 10/10 and the Wi-Fi hotspot works.
+
+The implementation lives in `clatd-bearer-manager` in the `clatd-gsm` fork, not
+here - own nftables table (clatd rebuilds its own on every start and would drop a
+chain added to it), check-before-write so redundant dispatcher invocations do not
+re-touch state, and atomic table replacement.
+
+Note this also makes tethered traffic indistinguishable from first-party traffic
+on the NAT64 path. That is unavoidable - after translation and hotspot masquerade
+the two are identical - but worth stating plainly in anything user-facing.
+
+## `ofono2mm`: swallowed activation failures produce an NM retry storm
+
+Patch `0012`. `mm_bearer.py::doConnect()` wrapped oFono's `Active=True` in
+`asyncio.wait_for(..., timeout=5.0)` and then swallowed every exception whose
+text did not contain `"GPRS"`. A failed or slow activation therefore returned
+*successfully*, so `Simple.Connect()` handed NetworkManager a bearer whose
+`Interface` was still `""`. libmm-glib maps `""` to NULL, so
+`nm_modem_set_data_port()` fails with **"missing data port"**, the activation
+goes `config-failed`, and NM re-auto-activates immediately - roughly four times
+per second.
+
+Also fixed in the same path:
+
+- 5s is below this modem's real setup time; raised to 30s.
+- `active_connect` was not decremented on the failure path, so one failed
+  activation wedged every later `Connect()` for that bearer.
+- `Simple.Connect()` fell back to `Bearer/0` unconditionally on any exception,
+  handing back a bearer that might have no interface at all.
+- `mm_modem.py` registered `Ports` with port type `0`, outside `MMModemPortType`
+  (UNKNOWN=1, NET=2, AT=3) - which is why `mmcli` printed
+  `ports: /ril_0 ((null))`. Cosmetic; NM reads the bearer's `Interface`.
+
+NM's retry rate dropped from ~4/second to one per ~5.5s, and the real underlying
+error (`DBusError('Operation failed')` from oFono) became visible instead of
+being hidden.
+
+## `routectld`: every MMS send fails on a single-APN carrier
+
+Patch `0013`. `_get_mms_interface()` tested for key *presence*:
+
+```python
+if "Settings" in properties:
+    return properties["Settings"]["Interface"]
+```
+
+oFono publishes `Settings`/`IPv6.Settings` for every context but leaves them
+**empty** until activation. When MMS shares its APN with the internet context the
+MMS context is never activated separately - `mmsd` detects this itself and logs
+*"Internet and MMS contexts use the same APN, no activation needed"* - so
+`Settings` is present but empty and the lookup raises `KeyError`.
+
+`handle_client` then swallowed the exception and closed the connection without
+replying, which to the client is indistinguishable from a hang: `mmsd` logs
+`Route daemon closed the connection without a response` and retries forever.
+Because `routectld` is not run verbose, a hard `KeyError` produced no log output
+anywhere.
+
+The patch looks for `Interface` *inside* the settings dicts, falls back to the
+internet bearer when the MMS context has none, and always sends a response so a
+failure is reported rather than looking like a hang. With it applied the direct
+protocol test returns `{"ok": true}` and MMS send and receive were both confirmed
+(`Response status: 200` in each direction).
+
+## NetworkManager keeps a stale modem proxy across a ModemManager restart
+
+Not patched here, but worth knowing when debugging this stack. After restarting
+`ModemManager`/`ofono2mm`, NM logs:
+
+```
+modem-manager: ModemManager now available
+modem-manager: modem with path /org/freedesktop/ModemManager1/Modem/0 already exists, ignoring
+```
+
+and then sits in `connecting (prepare)` indefinitely, never calling
+`Simple.Connect()` - it is holding a proxy to the dead instance. `systemctl
+restart NetworkManager` clears it. This is the same signature as the "NM stuck in
+prepare, only Disconnect calls, never Connect" behaviour recorded earlier in this
+file, and it also explains Settings showing an empty APN list after a restart.
+
+## Measuring this stack
+
+Two methodology notes that cost a lot of time to learn.
+
+**Drop counts are misleading; measure fraction-of-time-connected.** A reading of
+"0 drops in 90 seconds" twice turned out to mean the bearer was dead and no
+longer retrying, not that it was stable. `bearer-watchdog` samples every 10s -
+default-route interface, global address, and a real TCP probe - and forces a
+reconnect after two consecutive failures with a cooldown, logging to CSV so arms
+can be compared over tens of minutes.
+
+**This modem is destabilized by intervention.** Repeated manual reconnects,
+daemon restarts and forced activations reliably produced a terminal "no address,
+no retry" state that did not occur once in ~90 minutes of unattended observation.
+Several early conclusions here were confounded by exactly that. Measure passively.
+
+Hypotheses ruled out with direct evidence, recorded so they are not
+re-investigated:
+
+| Hypothesis | Evidence against |
+|---|---|
+| Carrier-side PDN policy | S25 on the same SIM/tower/APN holds one prefix indefinitely |
+| APN configuration | `fast.t-mobile.com`, `mobilenet` and `wholesale` all churn identically |
+| RAT | LTE churns at least as fast as 5G NR |
+| NetworkManager racing the RIL | A 5s reconnect backoff paced retries exactly as designed and left `AT+EIF` failure rates unchanged |
+| Wi-Fi hotspot / IWLAN interaction | 78.8% uptime with hotspot up vs 74.7% down |
+| Screen state / modem power saving | 78.1% screen-on vs 78.8% screen-off; `handleSendDeviceStateRequest` toggles do not align with drops |
+| Carrier NAT64 broken | Direct IPv6 to the PLAT prefix returns real HTTP responses in ~0.2s |
