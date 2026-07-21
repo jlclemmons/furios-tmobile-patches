@@ -2037,8 +2037,8 @@ decremented - `net.ipv4.ip_default_ttl` would only fix locally-generated packets
 Verified with a client-traffic proxy (`ip_default_ttl=5`): 5/5 with the rule,
 0/3 without. IPv4 through CLAT went from 0% to 10/10 and the Wi-Fi hotspot works.
 
-The implementation lives in `clatd-bearer-manager` in the `clatd-gsm` fork, not
-here - own nftables table (clatd rebuilds its own on every start and would drop a
+The implementation belongs in `clatd-bearer-manager` in `FuriLabs/clatd-gsm`,
+not here, and is not upstream yet - own nftables table (clatd rebuilds its own on every start and would drop a
 chain added to it), check-before-write so redundant dispatcher invocations do not
 re-touch state, and atomic table replacement.
 
@@ -2072,8 +2072,8 @@ synthesizes against that fixed prefix independently of whatever the carrier's
 resolver uses. Verified live with Wi-Fi connected and preferred: MMS send and
 receive both confirmed working against a previously reproducible failure.
 
-Like the hop-limit fix, this lives in `clatd-bearer-manager` in the `clatd-gsm`
-fork rather than here.
+This lives in `clatd-bearer-manager` in `FuriLabs/clatd-gsm`, not here - merged
+upstream as PR #1.
 
 ## `ofono2mm`: swallowed activation failures produce an NM retry storm
 
