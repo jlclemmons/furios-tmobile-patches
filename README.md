@@ -2046,6 +2046,35 @@ Note this also makes tethered traffic indistinguishable from first-party traffic
 on the NAT64 path. That is unavoidable - after translation and hotspot masquerade
 the two are identical - but worth stating plainly in anything user-facing.
 
+## MMS over Wi-Fi: the NAT64 prefix was only routed as a side effect
+
+Every MMS test in this file up to this point ran either over USB-only access or
+with Wi-Fi switched off - never with Wi-Fi genuinely connected and preferred,
+which is the normal case for most users. Tested that way, MMS failed
+reproducibly: `mmsd` resolved the MMSC to a fresh DNS64-synthesized address
+correctly via the cellular resolver, but the route to that address went out
+`wlan0`.
+
+Same class as the original PLAT-discovery bug documented above - Wi-Fi silently
+winning routes meant for cellular-only destinations - just hitting `mmsd`'s
+traffic instead of `clatd`'s.
+
+The cause was in `manage_cellular()`: the NAT64 prefix only ever got routed via
+cellular as a *side effect* of correcting clatd's self-selected address, so it
+was skipped entirely whenever clatd picked correctly on the first try. That is
+the common case now that the DNS64-resolver routes are fixed, which is why this
+survived so long undetected.
+
+The fix pulls prefix-routing into its own unconditional step
+(`ensure_nat64_prefix_routes()`) and additionally routes the RFC 6052 well-known
+prefix `64:ff9b::/96`, since `systemd-resolved`'s own local DNS64 stub
+synthesizes against that fixed prefix independently of whatever the carrier's
+resolver uses. Verified live with Wi-Fi connected and preferred: MMS send and
+receive both confirmed working against a previously reproducible failure.
+
+Like the hop-limit fix, this lives in `clatd-bearer-manager` in the `clatd-gsm`
+fork rather than here.
+
 ## `ofono2mm`: swallowed activation failures produce an NM retry storm
 
 Patch `0012`. `mm_bearer.py::doConnect()` wrapped oFono's `Active=True` in
