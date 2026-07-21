@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""
+Watchdog and uptime recorder for the FLX1s cellular bearer.
+
+Test instrumentation, not a fix. NetworkManager applies the bearer's IP
+config once at activation and never reapplies it, so when the context
+rebuilds itself with a new address - which it does constantly - NM keeps
+reporting the device as activated while the kernel has nothing usable.
+There is also a terminal mode where the bearer stops retrying altogether
+and simply stays dead.
+
+Both look identical from NM. This samples what actually works, forces a
+reconnect when it doesn't, and writes a CSV so a hypothesis can be judged
+on fraction-of-time-connected over tens of minutes rather than on drop
+counts over two.
+"""
+
+import csv
+import os
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+INTERVAL = 10
+PROBE_HOST = "2606:4700:4700::1111"
+PROBE_PORT = 443
+PROBE_TIMEOUT = 4
+
+# Two consecutive bad samples before acting, so a single probe lost to an
+# in-flight rebuild doesn't trigger a reconnect that would itself cause one.
+FAILURES_BEFORE_RECOVERY = 2
+
+# A reconnect takes several seconds to settle. Probing during that window
+# reports failure and would stack a second reconnect on top of the first.
+RECOVERY_COOLDOWN = 60
+
+LOG_PATH = "/var/log/bearer-watchdog.csv"
+
+
+def run(*args, timeout=90):
+    try:
+        return subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout
+        ).stdout
+    except Exception:
+        return ""
+
+
+def default_route_iface():
+    for line in run("ip", "-6", "route", "show", "default").splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            return parts[parts.index("dev") + 1]
+
+    return None
+
+
+def global_addr(iface):
+    if not iface:
+        return None
+
+    for line in run("ip", "-6", "addr", "show", iface).splitlines():
+        line = line.strip()
+        if line.startswith("inet6 ") and "scope global" in line:
+            return line.split()[1]
+
+    return None
+
+
+def probe():
+    try:
+        with socket.create_connection((PROBE_HOST, PROBE_PORT), PROBE_TIMEOUT):
+            return True
+    except Exception:
+        return False
+
+
+def recover():
+    run("nmcli", "device", "disconnect", "/ril_0")
+    time.sleep(4)
+    run("nmcli", "-w", "60", "device", "connect", "/ril_0")
+    time.sleep(6)
+    run("/usr/libexec/clatd-bearer-manager")
+
+
+def main():
+    label = sys.argv[1] if len(sys.argv) > 1 else "unlabelled"
+    failures = 0
+    last_recovery = 0.0
+
+    needs_header = not os.path.exists(LOG_PATH) or os.path.getsize(LOG_PATH) == 0
+
+    with open(LOG_PATH, "a", newline="", buffering=1) as handle:
+        log = csv.writer(handle)
+        if needs_header:
+            log.writerow(["timestamp", "label", "healthy", "iface", "address", "action"])
+
+        while True:
+            iface = default_route_iface()
+            address = global_addr(iface)
+            healthy = bool(iface) and bool(address) and probe()
+            action = ""
+
+            if healthy:
+                failures = 0
+            else:
+                failures += 1
+                if (
+                    failures >= FAILURES_BEFORE_RECOVERY
+                    and time.monotonic() - last_recovery > RECOVERY_COOLDOWN
+                ):
+                    action = "recover"
+                    recover()
+                    last_recovery = time.monotonic()
+                    failures = 0
+
+            log.writerow([
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                label,
+                int(healthy),
+                iface or "",
+                address or "",
+                action,
+            ])
+
+            time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()
